@@ -42,7 +42,7 @@ pip install -r agent/requirements-dev.txt   # 只运行不测试的话装 requir
 | `DEEPSEEK_BASE_URL` | 默认 `https://api.deepseek.com` |
 | `DEEPSEEK_MODEL` | 默认 `deepseek-flash`。`deepseek-v4-pro` 不支持图像，不能用 |
 | `FOXCAR_HOST` | 小车地址，例如 `192.168.1.50`（默认端口 8080）或 `192.168.1.50:8080` |
-| `FOXCAR_CAM_HFOV_DEG`、`FOXCAR_CAM_PITCH_DEG`、`FOXCAR_CAM_HEIGHT_M` | 可选。快照画面的水平视场角、摄像头下倾角、离地高度，默认 70°、10°、0.10 m，**需要在实车上标定** |
+| `FOXCAR_CAM_HFOV_DEG`、`FOXCAR_CAM_PITCH_DEG`、`FOXCAR_CAM_HEIGHT_M` | 可选。快照画面的水平视场角、摄像头下倾角、离地高度，默认 90°、20°、0.12 m（按车身模型：镜头离地 120mm、下俯 20°，模组标称对角视场 98.3° 换算成 16:9 画面的水平视场），**需要在实车上标定** |
 | `DEEPSEEK_THINKING` | 可选，`enabled` 或 `disabled`，会发送 `{"thinking":{"type":...}}`。默认不发送，用 API 默认值（思考模式） |
 | `FOXCAR_AGENT_LOG_DIR` | 可选，运行记录目录，默认 `agent/runs/` |
 
@@ -112,7 +112,7 @@ python -m pytest            # 约 170 个测试，几十秒
 标定方法：车正前方 1 米和左前方（例如前 1 米、左 0.5 米）各放一个标记，反复运行
 
 ```bash
-python -m foxcar_agent --car 192.168.1.50 --snapshot calib.jpg --hfov 70 --pitch 10 --cam-height 0.10
+python -m foxcar_agent --car 192.168.1.50 --snapshot calib.jpg --hfov 90 --pitch 20 --cam-height 0.12
 ```
 
 调整参数直到 `calib.jpg` 里的「1m」刻度和箭头末端落在标记上，再把数值写进 `.env`。`--snapshot` 只读：只请求 `/snapshot.jpg` 和 `/api/status`，不连 WebSocket、不切模式、不发技能、不调用模型，也不需要 API key。

@@ -58,13 +58,15 @@ def test_fake_car_renders_the_target_where_geometry_says() -> None:
     sim = FakeCarSim()
     bearing, _ = sim.target_bearing_distance("red_cup")
     img = Image.open(io.BytesIO(sim.render_jpeg())).convert("RGB")
-    xs = [x for x in range(img.width) for y in range(img.height)
-          if (lambda p: p[0] > 150 and p[1] < 80 and p[2] < 80)(img.getpixel((x, y)))]
-    assert xs, "the red cup should be visible from the start pose"
+    red = [(x, y) for x in range(img.width) for y in range(img.height)
+           if (lambda p: p[0] > 150 and p[1] < 80 and p[2] < 80)(img.getpixel((x, y)))]
+    assert red, "the red cup should be visible from the start pose"
     from foxcar_agent.geometry import CameraModel
-    cam = CameraModel(70.0, 10.0, 0.10, img.width, img.height)
+    c = sim.camera
+    cam = CameraModel(c.hfov_deg, c.pitch_deg, c.height_m, img.width, img.height)
+    xs = [x for x, _ in red]
     centre_x = (min(xs) + max(xs)) / 2
-    # pixel column of the cup's centre maps back to its bearing within a couple of degrees
-    import math
-    seen = math.degrees(math.atan((cam.cx - centre_x) / cam.fx * math.cos(math.radians(10.0))))
-    assert abs(seen - bearing) < 3.0
+    bottom_y = max(y for _, y in red)  # where the cup stands on the floor
+    # the cup's base pixel maps back to its bearing within a couple of degrees
+    seen = cam.bearing_of_pixel(centre_x, bottom_y)
+    assert seen is not None and abs(seen - bearing) < 3.0

@@ -121,9 +121,9 @@ class CameraConfig:
     ``height_m`` the lens height above the floor.
     """
 
-    hfov_deg: float = 70.0
-    pitch_deg: float = 10.0
-    height_m: float = 0.10
+    hfov_deg: float = 90.0
+    pitch_deg: float = 20.0
+    height_m: float = 0.12
 
     def validate(self) -> None:
         if not 20.0 <= self.hfov_deg <= 170.0:
