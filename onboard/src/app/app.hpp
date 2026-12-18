@@ -48,6 +48,7 @@ private:
     void emit_event(const std::string& level, const std::string& code, const std::string& msg);
     void push_out(const std::string& text);
     bool set_mode(Mode m, std::string* err);
+    bool accept_web_drive(const std::string& client, bool active, int64_t now);
     bool start_recording(std::string* err);
     void stop_recording();
     void load_model();
@@ -88,6 +89,11 @@ private:
     std::deque<std::string> out_queue_;
 
     std::atomic<bool> running_{false};
+    std::atomic<bool> gamepad_connected_{false};
+    // 网页驾驶权（见 accept_web_drive）
+    std::mutex web_mu_;
+    std::string web_owner_;
+    int64_t web_owner_active_ns_ = 0;
     std::thread control_thread_, telemetry_thread_;
     int64_t start_ns_ = 0;
 };

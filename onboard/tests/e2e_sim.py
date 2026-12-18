@@ -179,6 +179,21 @@ def run_tests(car: FoxCar, port: int, portal: int, data_dir: Path) -> None:
     d.throttle = 0.0
     time.sleep(0.6)
 
+    # 3b. 两个页面同时打开：正在操作的页面有控制权，另一个页面每秒 20 次的零值不能打断它
+    d2 = Driver(car)
+    d.throttle = 0.6
+    msg = wait_telemetry(obs, lambda m: m["cmd_v"] > 0.28, timeout=3)
+    check("两个页面：操作中的页面不被另一页的零值打断", msg is not None, f"cmd_v={msg and msg['cmd_v']}")
+    d.throttle = 0.0
+    time.sleep(0.8)
+    d2.throttle = -0.6
+    msg = wait_telemetry(obs, lambda m: m["cmd_v"] < -0.28, timeout=3)
+    check("两个页面：松手后另一页可以接手", msg is not None, f"cmd_v={msg and msg['cmd_v']}")
+    d2.throttle = 0.0
+    time.sleep(0.6)
+    d2.close()
+    time.sleep(0.6)
+
     # 4. 在线参数
     cfg = car.config()
     check("读取参数", "v_max" in cfg and "speed_kp" in cfg, f"{len(cfg)} 项")
@@ -313,12 +328,25 @@ def run_tests(car: FoxCar, port: int, portal: int, data_dir: Path) -> None:
     conn.request("GET", "/")
     resp = conn.getresponse()
     body = resp.read()
-    check("首页", resp.status == 200 and b"<html" in body.lower()[:500] or b"<!doctype" in body.lower()[:200],
+    check("首页", resp.status == 200 and (b"<html" in body.lower()[:500] or b"<!doctype" in body.lower()[:200]),
           f"{resp.status} {len(body)} 字节")
+    check("网页文件不缓存", resp.getheader("Cache-Control") == "no-cache", resp.getheader("Cache-Control"))
     conn.close()
 
     d.close()
     obs.close()
+
+    # 12. 遥控端全部断开：自动模式超时退出并停车
+    with car.ws() as w:
+        w.send({"type": "mode", "mode": "auto"})
+        ack = w.recv_type("ack", where=lambda m: m.get("of") == "mode")
+    check("进入 auto（准备断开测试）", ack.get("ok") is True)
+    time.sleep(0.5)
+    check("刚断开时仍在 auto", car.status()["mode"] == "auto")
+    time.sleep(2.0)
+    st = car.status()
+    check("网页和手柄全断开 1.5 秒后退出自动模式", st["mode"] == "manual" and abs(st["cmd_v"]) < 0.05,
+          f"mode={st['mode']} cmd_v={st['cmd_v']}")
 
 
 if __name__ == "__main__":

@@ -20,6 +20,9 @@ public:
     void set(double duty_l, double duty_r, bool enable);
     void emergency_stop();  // async-signal-safe
     void shutdown();
+    // 守护进程被强杀（kill -9、OOM）后由启动脚本调用（foxcar --safe-stop）：
+    // sysfs PWM 的状态在进程死后仍然保留，必须显式清零
+    static void force_off(const Config& cfg);
     std::string describe() const { return desc_; }
 
 private:
@@ -54,16 +57,24 @@ private:
     std::thread thread_;
 };
 
-// 电池：分压后接 SARADC，电压 = raw * scale(mV) / 1000 * 分压比
+// 电池：分压后接 SARADC，电压 = raw * scale(mV) / 1000 * 分压比。
+// ADC 引脚悬空时读数会乱跳，所以要连续 2 秒读数都合理（每节 2.8~4.4V、ADC 没饱和）才认为接了电池，
+// 连续 2 秒不合理才撤销；之间的读数照常上报（电池真的快没电时低电保护还要起作用）。
 class AdcBattery {
 public:
     bool init(const Config& cfg, std::string* err);
-    bool read(double* volts);
+    bool read(double* volts);  // 只在控制线程调用，约 10Hz
+    bool valid() const { return valid_.load(); }
 
 private:
     std::string raw_path_;
     double scale_mv_ = 1.7578125;
     double divider_ = 1.0;
+    double v_min_ = 8.4, v_max_ = 13.2;
+    double filtered_ = 0;
+    int streak_ = 0;
+    bool last_plausible_ = false, warned_ = false;
+    std::atomic<bool> valid_{false};
 };
 
 }  // namespace fc

@@ -14,6 +14,7 @@
 #include "common/config.hpp"
 #include "common/log.hpp"
 #include "common/util.hpp"
+#include "hal/board_parts.hpp"
 
 #ifndef FOXCAR_VERSION
 #define FOXCAR_VERSION "dev"
@@ -47,6 +48,7 @@ void usage() {
         "  --set key=value     覆盖任意配置项，可重复\n"
         "  --log-level LEVEL   debug/info/warn/error\n"
         "  --print-config      打印带注释的默认配置后退出\n"
+        "  --safe-stop         把电机 PWM 清零、STBY 拉低后退出（启动脚本在守护进程退出后调用）\n"
         "  --version           打印版本\n");
 }
 
@@ -55,7 +57,7 @@ void usage() {
 int main(int argc, char** argv) {
     fc::Config cfg;
     std::string config_path;
-    bool sim = false, explicit_config = false;
+    bool sim = false, explicit_config = false, safe_stop = false;
     std::vector<std::pair<std::string, std::string>> overrides;
 
     for (int i = 1; i < argc; i++) {
@@ -72,6 +74,8 @@ int main(int argc, char** argv) {
             explicit_config = true;
         } else if (a == "--sim") {
             sim = true;
+        } else if (a == "--safe-stop") {
+            safe_stop = true;
         } else if (a == "--port") {
             overrides.push_back({"http_port", next("--port")});
         } else if (a == "--web-root") {
@@ -128,6 +132,13 @@ int main(int argc, char** argv) {
     for (const auto& kv : overrides) {
         if (!cfg.has(kv.first)) LOGW("未知配置项：%s", kv.first.c_str());
         cfg.set(kv.first, kv.second);
+    }
+
+    if (safe_stop) {
+        if (sim || cfg.get("motor_driver") != "tb6612") return 0;
+        fc::Tb6612::force_off(cfg);
+        LOGI("电机输出已关闭");
+        return 0;
     }
 
     signal(SIGPIPE, SIG_IGN);

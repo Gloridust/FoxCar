@@ -499,7 +499,8 @@ void HttpServer::serve_static(const HttpRequest& req, HttpConn& conn) {
         return;
     }
     HttpHeaders extra;
-    extra.push_back({"Cache-Control", ends_with(path, ".html") ? "no-cache" : "max-age=300"});
+    // 文件都很小，又在局域网里，不缓存，省得改完网页还要手动改版本号
+    extra.push_back({"Cache-Control", "no-cache"});
     conn.send_response(200, mime_type_for(path), data, extra);
 }
 

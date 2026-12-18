@@ -54,12 +54,12 @@ public:
 
     std::string describe() const override {
         return std::string("电机:") + (motors_ok_ ? motors_.describe() : "无") + " 编码器:" + (enc_ok_ ? "有" : "无") +
-               " 电池检测:" + (batt_ok_ ? "有" : "无");
+               " 电池检测:" + (!batt_ok_ ? "无" : battery_.valid() ? "有" : "有（读数异常）");
     }
 
     bool has_motors() const override { return motors_ok_; }
     bool has_encoders() const override { return enc_ok_; }
-    bool has_battery() const override { return batt_ok_; }
+    bool has_battery() const override { return batt_ok_ && battery_.valid(); }
 
 private:
     const Config& cfg_;

@@ -86,7 +86,7 @@ dist: target
 	rm -rf build/dist && mkdir -p build/dist/bin build/dist/web
 	cp build/target/foxcar.stripped build/dist/bin/foxcar
 	cp build/target/foxcar-bench.stripped build/dist/bin/foxcar-bench
-	cp -r ../web/index.html ../web/*.js ../web/*.css build/dist/web/ 2>/dev/null || true
+	cd ../web && cp index.html app.js style.css manifest.webmanifest icon.svg icon-192.png $(CURDIR)/build/dist/web/
 	cp foxcar.conf.example build/dist/foxcar.conf.example
 
 clean:

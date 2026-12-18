@@ -60,6 +60,25 @@ void Tb6612::emergency_stop() {
     stby_.set(0);
 }
 
+void Tb6612::force_off(const Config& cfg) {
+    std::string e;
+    GpioOut stby;
+    if (stby.open(gpio_parse(cfg.get("gpio_stby")), 0, "foxcar-safe-stop", &e))
+        stby.set(0);
+    else
+        LOGW("STBY：%s", e.c_str());
+    int64_t period = cfg.get_int("pwm_period_ns");
+    if (period <= 0) period = 50000;
+    for (const char* side : {"left", "right"}) {
+        PwmOut pwm;  // open() 先把占空比写 0，close() 关闭并取消导出
+        std::string chip = cfg.get(std::string("pwm_") + side + "_chip");
+        if (pwm.open(chip, cfg.get_int(std::string("pwm_") + side + "_channel"), period, &e))
+            pwm.close();
+        else
+            LOGW("PWM %s：%s", side, e.c_str());
+    }
+}
+
 void Tb6612::shutdown() {
     pwm_l_.set_duty(0);
     pwm_r_.set_duty(0);

@@ -1,0 +1,136 @@
+# FoxCar 板端配置。复制到 /etc/foxcar.conf 后按需修改。
+# 格式：key = value；# 开头为注释。未写的项使用默认值。
+
+# HTTP/WebSocket 端口
+http_port = 8080
+# 强制门户端口：热点模式下手机连上后自动弹出遥控页，0 表示不监听
+portal_port = 80
+# 遥控网页目录
+web_root = /usr/share/foxcar/web
+# 录制数据目录（建议放在空间大的分区，例如 /root/foxcar/data）
+data_dir = /userdata/foxcar/data
+# 驾驶模型，旁边需有同名 .json 说明文件
+model_path = /userdata/foxcar/models/pilot.rknn
+# 车辆名称，写入录制数据
+car_id = foxcar-1
+# 在线修改的参数保存在这里，启动时覆盖本文件
+runtime_conf = /userdata/foxcar/runtime.conf
+# WiFi 管理脚本
+wifi_script = /usr/bin/foxcar-wifi
+# 蓝牙管理脚本
+bt_script = /usr/bin/foxcar-bt
+# 轮径
+wheel_diameter_m = 0.065
+# 轮距（两轮中心距）
+track_width_m = 0.163
+# PWM 满占空比时的空载轮速 m/s，用作前馈
+wheel_speed_noload = 2.1
+# 油门满量程对应的线速度 m/s（可在线修改）
+v_max = 0.5
+# 转向满量程对应的角速度 rad/s（可在线修改）
+w_max = 3.0
+# 线加速度上限 m/s^2（可在线修改）
+accel_max = 1.5
+# 角加速度上限 rad/s^2（可在线修改）
+alpha_max = 12.0
+# 最大占空比 0..1（可在线修改）
+pwm_max = 0.8
+# 电机起转所需的最小占空比（可在线修改）
+pwm_deadband = 0.08
+# 控制循环频率
+control_hz = 50
+# 指令超时停车（可在线修改）
+watchdog_ms = 300
+# 人工接管判定阈值（可在线修改）
+deadzone = 0.15
+# 人松手多久后交还自动驾驶（可在线修改）
+takeover_release_s = 1.0
+# 自动/agent 模式下网页和手柄全部断开多久后退出自动模式并停车，0 表示不检查（可在线修改）
+supervisor_timeout_s = 1.5
+# 轮速闭环比例系数（占空比 / (m/s)）（可在线修改）
+speed_kp = 0.6
+# 轮速闭环积分系数（可在线修改）
+speed_ki = 2.0
+# 有编码器时启用轮速闭环（可在线修改）
+closed_loop = true
+# 堵转判定：占空比超过此值（可在线修改）
+stall_pwm = 0.35
+# 堵转判定：实测速度低于此值 m/s（可在线修改）
+stall_speed = 0.03
+# 堵转判定持续时间（可在线修改）
+stall_time_s = 0.6
+# 低电压阈值，低于则限速（可在线修改）
+battery_low_v = 10.2
+# 截止电压，低于则停车（可在线修改）
+battery_cutoff_v = 9.6
+# tb6612 或 none
+motor_driver = tb6612
+# PWM 周期，50000ns = 20kHz
+pwm_period_ns = 50000
+# 左电机 PWM 控制器：寄存器地址（PWM8_M1，GPIO1_C4）或 pwmchip 编号
+pwm_left_chip = ff490000
+pwm_left_channel = 0
+# 右电机 PWM 控制器：寄存器地址（PWM9_M1，GPIO1_C5）或 pwmchip 编号
+pwm_right_chip = ff490010
+pwm_right_channel = 0
+# 左电机方向 AIN1（GPIO1_C0）
+gpio_ain1 = 48
+# 左电机方向 AIN2（GPIO1_C1）
+gpio_ain2 = 49
+# 右电机方向 BIN1（GPIO1_C2）
+gpio_bin1 = 50
+# 右电机方向 BIN2（GPIO1_C3）
+gpio_bin2 = 51
+# 驱动使能 STBY（GPIO1_C6）
+gpio_stby = 54
+# 左电机反向
+invert_left = false
+# 右电机反向（两侧电机镜像安装，通常一侧要反）
+invert_right = true
+# 是否接了编码器
+encoders = true
+# 左编码器 A（GPIO1_D0）
+gpio_enc_left_a = 56
+# 左编码器 B（GPIO1_D1）
+gpio_enc_left_b = 57
+# 右编码器 A（GPIO1_D2）
+gpio_enc_right_a = 58
+# 右编码器 B（GPIO1_D3）
+gpio_enc_right_b = 59
+# 轮子每转计数（A 相双边沿：11 线 x 2 x 减速比 9.6），需标定
+counts_per_rev = 211.2
+invert_enc_left = false
+invert_enc_right = true
+# 电池分压后接的 ADC（默认通道 1 = GPIO4_C1；通道 0 板上有上拉，空载读满量程，不要用），留空表示没有
+battery_adc = /sys/bus/iio/devices/iio:device0/in_voltage1_raw
+# 电池串数；读数超出 2.0~4.5V/节 视为没接电池检测
+battery_cells = 3
+battery_adc_scale = /sys/bus/iio/devices/iio:device0/in_voltage_scale
+# 分压比，例如 100k/12k 为 (100+12)/12
+battery_divider = 9.333
+# auto、rkmpi、sim 或 none
+camera = auto
+# 网页视频宽度（全视场 16:9，宽高都取 16 的倍数）
+stream_width = 512
+# 网页视频高度
+stream_height = 288
+# 网页视频帧率上限
+stream_fps = 15
+# 网页视频 JPEG 质量
+stream_quality = 60
+# 录制与推理图像宽度（从传感器中心裁 5:3）
+record_width = 320
+# 录制图像高度
+record_height = 192
+# 录制与推理帧率
+record_fps = 20
+# 录制 JPEG 质量
+record_quality = 85
+# 水平视场角，未标定填 0
+camera_hfov_deg = 0
+# 板端 VI 通道 1 输出宽度（16:9 全视场缩小，再居中裁出录制尺寸）
+camera_vi1_width = 352
+# 板端 VI 通道 1 输出高度
+camera_vi1_height = 198
+# auto 或 none，也可以写成 /dev/input/eventN 指定设备
+gamepad = auto

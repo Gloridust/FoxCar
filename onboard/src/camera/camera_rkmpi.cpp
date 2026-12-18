@@ -10,9 +10,11 @@
 #include <cctype>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 #include <thread>
 
 #include "camera/camera.hpp"
+#include "camera/hw_jpeg.hpp"
 #include "common/config.hpp"
 #include "common/log.hpp"
 #include "common/util.hpp"
@@ -37,12 +39,13 @@ std::vector<int> find_pids(const char* comm) {
 // 找摄像头传感器的子设备。没接摄像头时 rkaiq 初始化会直接让进程崩溃，必须先检查。
 // 开机脚本 insmod_ko.sh 会加载全部传感器驱动，再卸掉没有识别到硬件的那些；
 // 识别到的传感器会出现在 /sys/class/video4linux/v4l-subdevN/name，例如 "m00_b_sc3336 4-0030"。
-bool find_sensor(std::string* entity) {
+bool find_sensor(std::string* entity, std::string* seen) {
     for (const auto& e : list_dir("/sys/class/video4linux")) {
         if (!starts_with(e, "v4l-subdev")) continue;
         std::string n;
         if (!read_file("/sys/class/video4linux/" + e + "/name", n)) continue;
         n = trim(n);
+        if (seen) *seen += (seen->empty() ? "" : "，") + e + "=" + n;
         if (n.empty() || starts_with(n, "rockchip-") || starts_with(n, "rkisp") || starts_with(n, "rkcif")) continue;
         *entity = n;
         return true;
@@ -119,6 +122,82 @@ bool vi_chn_create(int ch, int w, int h, std::string* err) {
     return true;
 }
 
+class HwJpegImpl : public HwJpeg {
+public:
+    HwJpegImpl(int chn, int w, int h) : chn_(chn), w_(w), h_(h) {}
+    ~HwJpegImpl() override {
+        if (venc_) {
+            RK_MPI_VENC_StopRecvFrame(chn_);
+            RK_MPI_VENC_DestroyChn(chn_);
+        }
+        if (pool_ != MB_INVALID_POOLID) RK_MPI_MB_DestroyPool(pool_);
+    }
+
+    bool init(int quality, std::string* err) {
+        if (w_ % 16 || h_ % 2) {
+            if (err) *err = "硬件 JPEG 要求宽度是 16 的倍数";
+            return false;
+        }
+        if (!venc_create(chn_, w_, h_, quality, 30, err)) return false;
+        venc_ = true;
+        MB_POOL_CONFIG_S pc;
+        memset(&pc, 0, sizeof(pc));
+        pc.u64MBSize = static_cast<RK_U64>(w_) * h_ * 3 / 2;
+        pc.u32MBCnt = 2;
+        pc.enAllocType = MB_ALLOC_TYPE_DMA;
+        pool_ = RK_MPI_MB_CreatePool(&pc);
+        if (pool_ == MB_INVALID_POOLID) {
+            if (err) *err = "MB 内存池创建失败";
+            return false;
+        }
+        return true;
+    }
+
+    bool encode(const Nv12View& f, std::vector<uint8_t>* out) override {
+        if (f.w != w_ || f.h != h_) return false;
+        std::lock_guard<std::mutex> lk(mu_);
+        MB_BLK blk = RK_MPI_MB_GetMB(pool_, static_cast<RK_U64>(w_) * h_ * 3 / 2, RK_TRUE);
+        if (!blk) return false;
+        auto* dst = static_cast<uint8_t*>(RK_MPI_MB_Handle2VirAddr(blk));
+        for (int y = 0; y < h_; y++) memcpy(dst + static_cast<size_t>(y) * w_, f.y + static_cast<size_t>(y) * f.y_stride, w_);
+        uint8_t* duv = dst + static_cast<size_t>(w_) * h_;
+        for (int y = 0; y < h_ / 2; y++)
+            memcpy(duv + static_cast<size_t>(y) * w_, f.uv + static_cast<size_t>(y) * f.uv_stride, w_);
+        RK_MPI_SYS_MmzFlushCache(blk, RK_FALSE);
+        VIDEO_FRAME_INFO_S vf;
+        memset(&vf, 0, sizeof(vf));
+        vf.stVFrame.pMbBlk = blk;
+        vf.stVFrame.u32Width = w_;
+        vf.stVFrame.u32Height = h_;
+        vf.stVFrame.u32VirWidth = w_;
+        vf.stVFrame.u32VirHeight = h_;
+        vf.stVFrame.enPixelFormat = RK_FMT_YUV420SP;
+        vf.stVFrame.u32FrameFlag = 160;
+        bool ok = RK_MPI_VENC_SendFrame(chn_, &vf, 1000) == RK_SUCCESS;
+        if (ok) {
+            VENC_STREAM_S st;
+            VENC_PACK_S pack;
+            memset(&st, 0, sizeof(st));
+            memset(&pack, 0, sizeof(pack));
+            st.pstPack = &pack;
+            ok = RK_MPI_VENC_GetStream(chn_, &st, 1000) == RK_SUCCESS;
+            if (ok) {
+                auto* p = static_cast<uint8_t*>(RK_MPI_MB_Handle2VirAddr(st.pstPack->pMbBlk));
+                out->assign(p, p + st.pstPack->u32Len);
+                RK_MPI_VENC_ReleaseStream(chn_, &st);
+            }
+        }
+        RK_MPI_MB_ReleaseMB(blk);
+        return ok && out->size() > 4;
+    }
+
+private:
+    int chn_, w_, h_;
+    bool venc_ = false;
+    MB_POOL pool_ = MB_INVALID_POOLID;
+    std::mutex mu_;
+};
+
 class RkmpiCamera : public Camera {
 public:
     explicit RkmpiCamera(const Config& cfg) {
@@ -131,6 +210,7 @@ public:
         stream_fps_ = clamp(cfg.get_int("stream_fps"), 1, 30);
         frame_fps_ = clamp(cfg.get_int("record_fps"), 1, 30);
         stream_q_ = cfg.get_int("stream_quality");
+        record_q_ = cfg.get_int("record_quality");
         hfov_ = cfg.get_double("camera_hfov_deg");
         // 在 VI 通道 1 的图像里居中裁出录制尺寸（偶数坐标）
         x0_ = ((vw_ - rw_) / 2) & ~1;
@@ -144,9 +224,10 @@ public:
             if (err) *err = "录制尺寸必须是偶数且不大于 VI 通道 1 的尺寸";
             return false;
         }
-        std::string entity;
-        if (!find_sensor(&entity)) {
+        std::string entity, seen;
+        if (!find_sensor(&entity, &seen)) {
             if (err) *err = "没有检测到摄像头（排线没插好，或开机时没接）";
+            LOGI("现有的 v4l 子设备：%s", seen.empty() ? "无" : seen.c_str());
             return false;
         }
         sensor_ = sensor_model(entity);
@@ -207,23 +288,8 @@ public:
         bound_ = true;
         // 录制用的硬件 JPEG：失败就退回软件编码
         std::string e;
-        venc1_ = venc_create(1, rw_, rh_, 85, 30, &e);
-        if (venc1_) {
-            MB_POOL_CONFIG_S pc;
-            memset(&pc, 0, sizeof(pc));
-            pc.u64MBSize = static_cast<RK_U64>(rw_) * rh_ * 3 / 2;
-            pc.u32MBCnt = 2;
-            pc.enAllocType = MB_ALLOC_TYPE_DMA;
-            pool_ = RK_MPI_MB_CreatePool(&pc);
-            if (pool_ == MB_INVALID_POOLID) {
-                LOGW("MB 内存池创建失败，录制改用软件 JPEG");
-                RK_MPI_VENC_StopRecvFrame(1);
-                RK_MPI_VENC_DestroyChn(1);
-                venc1_ = false;
-            }
-        } else {
-            LOGW("%s，录制改用软件 JPEG（较慢）", e.c_str());
-        }
+        jpeg_ = make_hw_jpeg(1, rw_, rh_, record_q_, &e);
+        if (!jpeg_) LOGW("硬件 JPEG 不可用（%s），录制改用软件编码（每帧约 17ms CPU）", e.c_str());
         running_ = true;
         stream_thread_ = std::thread([this] { stream_loop(); });
         frame_thread_ = std::thread([this] { frame_loop(); });
@@ -247,15 +313,7 @@ public:
             RK_MPI_VENC_DestroyChn(0);
             venc0_ = false;
         }
-        if (venc1_) {
-            RK_MPI_VENC_StopRecvFrame(1);
-            RK_MPI_VENC_DestroyChn(1);
-            venc1_ = false;
-        }
-        if (pool_ != MB_INVALID_POOLID) {
-            RK_MPI_MB_DestroyPool(pool_);
-            pool_ = MB_INVALID_POOLID;
-        }
+        jpeg_.reset();
         if (chn0_) RK_MPI_VI_DisableChn(0, 0), chn0_ = false;
         if (chn1_) RK_MPI_VI_DisableChn(0, 1), chn1_ = false;
         if (dev_) RK_MPI_VI_DisableDev(0), dev_ = false;
@@ -264,40 +322,9 @@ public:
     }
 
     bool encode_jpeg(const Nv12View& f, int quality, std::vector<uint8_t>* out) override {
-        if (!venc1_) return jpeg_encode_nv12(f, quality, out);
-        MB_BLK blk = RK_MPI_MB_GetMB(pool_, static_cast<RK_U64>(rw_) * rh_ * 3 / 2, RK_TRUE);
-        if (!blk) return false;
-        auto* dst = static_cast<uint8_t*>(RK_MPI_MB_Handle2VirAddr(blk));
-        for (int y = 0; y < f.h; y++) memcpy(dst + y * rw_, f.y + static_cast<size_t>(y) * f.y_stride, rw_);
-        uint8_t* duv = dst + rw_ * rh_;
-        for (int y = 0; y < f.h / 2; y++) memcpy(duv + y * rw_, f.uv + static_cast<size_t>(y) * f.uv_stride, rw_);
-        RK_MPI_SYS_MmzFlushCache(blk, RK_FALSE);
-        VIDEO_FRAME_INFO_S vf;
-        memset(&vf, 0, sizeof(vf));
-        vf.stVFrame.pMbBlk = blk;
-        vf.stVFrame.u32Width = rw_;
-        vf.stVFrame.u32Height = rh_;
-        vf.stVFrame.u32VirWidth = rw_;
-        vf.stVFrame.u32VirHeight = rh_;
-        vf.stVFrame.enPixelFormat = RK_FMT_YUV420SP;
-        vf.stVFrame.u32FrameFlag = 160;
-        bool ok = RK_MPI_VENC_SendFrame(1, &vf, 1000) == RK_SUCCESS;
-        if (ok) {
-            VENC_STREAM_S st;
-            VENC_PACK_S pack;
-            memset(&st, 0, sizeof(st));
-            memset(&pack, 0, sizeof(pack));
-            st.pstPack = &pack;
-            ok = RK_MPI_VENC_GetStream(1, &st, 1000) == RK_SUCCESS;
-            if (ok) {
-                auto* p = static_cast<uint8_t*>(RK_MPI_MB_Handle2VirAddr(st.pstPack->pMbBlk));
-                out->assign(p, p + st.pstPack->u32Len);
-                RK_MPI_VENC_ReleaseStream(1, &st);
-            }
-        }
-        RK_MPI_MB_ReleaseMB(blk);
-        (void)quality;  // 硬件编码器质量在创建时固定
-        return ok && out->size() > 4;
+        // 硬件编码器的质量在创建时固定（record_quality）
+        if (!jpeg_) return jpeg_encode_nv12(f, quality, out);
+        return jpeg_->encode(f, out);
     }
 
     double frame_fps() const override { return meter_.rate(mono_ns()); }
@@ -308,12 +335,12 @@ public:
                                std::lround((y0_ + rh_) * sy)};
         return {{"sensor", sensor_}, {"width", rw_}, {"height", rh_}, {"fps", frame_fps_},
                 {"crop", crop},      {"hfov_deg", hfov_ > 0 ? nlohmann::json(hfov_) : nlohmann::json(nullptr)},
-                {"jpeg", venc1_ ? "hw" : "sw"}};
+                {"jpeg", jpeg_ ? "hw" : "sw"}};
     }
 
     std::string describe() const override {
         return sensor_ + "/RKMPI 视频流 " + std::to_string(sw_) + "x" + std::to_string(sh_) + "，推理/录制 " +
-               std::to_string(rw_) + "x" + std::to_string(rh_) + (venc1_ ? "（硬件 JPEG）" : "（软件 JPEG）");
+               std::to_string(rw_) + "x" + std::to_string(rh_) + (jpeg_ ? "（硬件 JPEG）" : "（软件 JPEG）");
     }
 
 private:
@@ -368,12 +395,12 @@ private:
 
     Sinks sinks_;
     std::string sensor_ = "SC3336";
-    int sw_, sh_, rw_, rh_, vw_, vh_, stream_fps_, frame_fps_, stream_q_;
+    int sw_, sh_, rw_, rh_, vw_, vh_, stream_fps_, frame_fps_, stream_q_, record_q_;
     int x0_ = 0, y0_ = 0;
     double hfov_ = 0;
     bool isp_ = false, sys_ = false, dev_ = false, chn0_ = false, chn1_ = false;
-    bool venc0_ = false, venc1_ = false, bound_ = false;
-    MB_POOL pool_ = MB_INVALID_POOLID;
+    bool venc0_ = false, bound_ = false;
+    std::unique_ptr<HwJpeg> jpeg_;
     RateMeter meter_;
     std::atomic<bool> running_{false};
     std::thread stream_thread_, frame_thread_;
@@ -382,5 +409,19 @@ private:
 }  // namespace
 
 std::unique_ptr<Camera> make_rkmpi_camera(const Config& cfg) { return std::make_unique<RkmpiCamera>(cfg); }
+
+bool rkmpi_sys_init(std::string* err) {
+    if (RK_MPI_SYS_Init() == RK_SUCCESS) return true;
+    if (err) *err = "RK_MPI_SYS_Init 失败（rockit 驱动没加载？）";
+    return false;
+}
+
+void rkmpi_sys_exit() { RK_MPI_SYS_Exit(); }
+
+std::unique_ptr<HwJpeg> make_hw_jpeg(int venc_chn, int width, int height, int quality, std::string* err) {
+    auto j = std::make_unique<HwJpegImpl>(venc_chn, width, height);
+    if (!j->init(quality, err)) return nullptr;
+    return j;
+}
 
 }  // namespace fc

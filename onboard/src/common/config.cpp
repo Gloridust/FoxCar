@@ -36,6 +36,7 @@ const std::vector<ConfigItem>& config_items() {
         {"watchdog_ms", "300", true, "指令超时停车"},
         {"deadzone", "0.15", true, "人工接管判定阈值"},
         {"takeover_release_s", "1.0", true, "人松手多久后交还自动驾驶"},
+        {"supervisor_timeout_s", "1.5", true, "自动/agent 模式下网页和手柄全部断开多久后退出自动模式并停车，0 表示不检查"},
         {"speed_kp", "0.6", true, "轮速闭环比例系数（占空比 / (m/s)）"},
         {"speed_ki", "2.0", true, "轮速闭环积分系数"},
         {"closed_loop", "true", true, "有编码器时启用轮速闭环"},
@@ -47,9 +48,9 @@ const std::vector<ConfigItem>& config_items() {
         // 电机驱动 TB6612
         {"motor_driver", "tb6612", false, "tb6612 或 none"},
         {"pwm_period_ns", "50000", false, "PWM 周期，50000ns = 20kHz"},
-        {"pwm_left_chip", "8", false, "左电机 PWM：pwmchip 编号（PWM8_M1，GPIO1_C4）"},
+        {"pwm_left_chip", "ff490000", false, "左电机 PWM 控制器：寄存器地址（PWM8_M1，GPIO1_C4）或 pwmchip 编号"},
         {"pwm_left_channel", "0", false, ""},
-        {"pwm_right_chip", "9", false, "右电机 PWM：pwmchip 编号（PWM9_M1，GPIO1_C5）"},
+        {"pwm_right_chip", "ff490010", false, "右电机 PWM 控制器：寄存器地址（PWM9_M1，GPIO1_C5）或 pwmchip 编号"},
         {"pwm_right_channel", "0", false, ""},
         {"gpio_ain1", "48", false, "左电机方向 AIN1（GPIO1_C0）"},
         {"gpio_ain2", "49", false, "左电机方向 AIN2（GPIO1_C1）"},
@@ -68,7 +69,9 @@ const std::vector<ConfigItem>& config_items() {
         {"invert_enc_left", "false", false, ""},
         {"invert_enc_right", "true", false, ""},
         // 电池
-        {"battery_adc", "/sys/bus/iio/devices/iio:device0/in_voltage0_raw", false, "电池分压后接的 ADC，留空表示没有"},
+        {"battery_adc", "/sys/bus/iio/devices/iio:device0/in_voltage1_raw", false,
+         "电池分压后接的 ADC（默认通道 1 = GPIO4_C1；通道 0 板上有上拉，空载读满量程，不要用），留空表示没有"},
+        {"battery_cells", "3", false, "电池串数；读数超出 2.0~4.5V/节 视为没接电池检测"},
         {"battery_adc_scale", "/sys/bus/iio/devices/iio:device0/in_voltage_scale", false, ""},
         {"battery_divider", "9.333", false, "分压比，例如 100k/12k 为 (100+12)/12"},
         // 摄像头与模型

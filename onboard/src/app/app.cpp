@@ -223,6 +223,7 @@ bool App::start(std::string* err) {
     };
     gh.on_connection = [this](bool connected, const std::string& name) {
         ctrl_.set_gamepad_connected(connected);
+        gamepad_connected_ = connected;
         emit_event(connected ? "info" : "warn", connected ? "gamepad" : "gamepad_lost",
                    connected ? "手柄已连接：" + name : "手柄已断开");
     };
@@ -334,6 +335,8 @@ void App::control_loop() {
     double batt_v = kNaN;
     bool batt_ok = false;
     int tick = 0;
+    double sup_timeout_s = 0;
+    int64_t unsupervised_since = 0;
     while (running_) {
         next += period;
         int64_t now = mono_ns();
@@ -353,6 +356,22 @@ void App::control_loop() {
             double v = 0;
             batt_ok = hal_->read_battery(&v);
             batt_v = batt_ok ? v : kNaN;
+        }
+        // 自动/agent 模式下网页（WebSocket）和手柄全部断开：超时后退出自动模式，车停下
+        if (tick % 50 == 1) sup_timeout_s = cfg_.get_double("supervisor_timeout_s");
+        if (ctrl_.mode() != Mode::Manual && sup_timeout_s > 0) {
+            if (http_.ws_count() > 0 || gamepad_connected_) {
+                unsupervised_since = 0;
+            } else if (unsupervised_since == 0) {
+                unsupervised_since = now;
+            } else if (now - unsupervised_since > static_cast<int64_t>(sup_timeout_s * 1e9)) {
+                std::string e;
+                set_mode(Mode::Manual, &e);
+                emit_event("warn", "supervisor_lost", "网页和手柄都断开了，已退出自动模式并停车");
+                unsupervised_since = 0;
+            }
+        } else {
+            unsupervised_since = 0;
         }
         if (skills_.busy() || ctrl_.mode() == Mode::Agent) {
             ControlState s = ctrl_.state();
@@ -597,6 +616,19 @@ bool App::apply_config(const json& changes, std::string* err) {
 
 // ------------------------------------------------------------------ 消息
 
+// 多个页面同时打开时（例如手机和电脑），正在操作（输入非零）的那个有控制权，
+// 其他页面每秒 20 次的零值不覆盖它；控制者松手 0.5 秒后任何页面都能接手。
+bool App::accept_web_drive(const std::string& client, bool active, int64_t now) {
+    std::lock_guard<std::mutex> lock(web_mu_);
+    if (!web_owner_.empty() && web_owner_ != client && now - web_owner_active_ns_ < 500000000LL) return false;
+    if (web_owner_ != client) {
+        web_owner_ = client;
+        web_owner_active_ns_ = 0;
+    }
+    if (active) web_owner_active_ns_ = now;
+    return true;
+}
+
 json App::handle_message(const json& msg, const std::string& client) {
     if (!msg.is_object() || !msg.contains("type") || !msg["type"].is_string()) return nullptr;
     std::string type = msg["type"];
@@ -605,7 +637,9 @@ json App::handle_message(const json& msg, const std::string& client) {
         return msg.contains(k) && msg[k].is_number() ? msg[k].get<float>() : def;
     };
     if (type == "drive") {
-        ctrl_.human_input(Source::Web, f("steer"), f("throttle"), parse_raw(msg.value("raw", json())), now);
+        float steer = f("steer"), throttle = f("throttle");
+        if (accept_web_drive(client, std::fabs(steer) > 0.02f || std::fabs(throttle) > 0.02f, now))
+            ctrl_.human_input(Source::Web, steer, throttle, parse_raw(msg.value("raw", json())), now);
         return nullptr;
     }
     if (type == "ping") {
