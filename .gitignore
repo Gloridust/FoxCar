@@ -1,0 +1,39 @@
+# 密钥
+.env
+
+# 数据集与模型权重（体积大，不入库）
+data/*
+!data/README.md
+models/*
+!models/README.md
+*.rknn
+*.onnx
+*.pt
+*.pth
+*.ckpt
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.ipynb_checkpoints/
+wandb/
+runs/
+
+# C/C++ 构建
+build/
+install/
+*.o
+compile_commands.json
+
+# 3D 打印切片输出
+*.gcode
+*.3mf.bak
+*.stl.bak
+
+# 编辑器与系统
+.vscode/
+.idea/
+.DS_Store
+*.swp
