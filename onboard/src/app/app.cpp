@@ -23,6 +23,21 @@
 
 namespace fc {
 
+namespace {
+
+// 给人看的模式名（协议里用 mode_name 的英文标识）
+const char* mode_label(Mode m) {
+    switch (m) {
+        case Mode::Manual: return "手动";
+        case Mode::Auto: return "自动";
+        case Mode::AutoSteer: return "自动转向";
+        case Mode::Agent: return "智能体";
+    }
+    return "未知";
+}
+
+}  // namespace
+
 using ojson = nlohmann::ordered_json;
 using json = nlohmann::json;
 
@@ -280,7 +295,7 @@ bool App::set_mode(Mode m, std::string* err) {
     if (m == Mode::Auto || m == Mode::AutoSteer) {
         std::lock_guard<std::mutex> lock(pilot_mu_);
         if (!pilot_ || !pilot_->loaded()) {
-            if (err) *err = "没有可用的驾驶模型，不能进入 " + std::string(mode_name(m)) + " 模式";
+            if (err) *err = std::string("没有可用的驾驶模型，不能进入") + mode_label(m) + "模式";
             return false;
         }
         if (!camera_) {
@@ -292,7 +307,7 @@ bool App::set_mode(Mode m, std::string* err) {
     if (old == m) return true;
     if (old == Mode::Agent) skills_.abort("mode_changed");
     ctrl_.set_mode(m);
-    emit_event("info", "mode", std::string("模式：") + mode_name(m));
+    emit_event("info", "mode", std::string("模式：") + mode_label(m));
     return true;
 }
 

@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<meta name="color-scheme" content="dark">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="FoxCar">
+<meta name="format-detection" content="telephone=no">
+<title>FoxCar 遥控</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-192.png">
+<!-- 车端对 .js/.css 有 5 分钟缓存：改了这两个文件就把 v= 加一 -->
+<link rel="stylesheet" href="style.css?v=1">
+<script src="app.js?v=1" defer></script>
+</head>
+<body>
+<main id="app">
+
+<section id="view-drive" class="view">
+  <img id="video" alt="" draggable="false">
+  <div id="video-msg" class="video-msg">视频连接中…</div>
+
+  <header id="topbar">
+    <div class="tb">
+      <span id="link-pill" class="pill link down"><i class="dot"></i><b id="link-text">连接中</b></span>
+      <span id="mode-pill" class="pill strong">—</span>
+      <span id="src-pill" class="pill">来源 —</span>
+      <span id="takeover-pill" class="pill warn" hidden>人工接管</span>
+      <span id="rec-pill" class="pill rec" hidden><i class="dot"></i><b id="rec-text"></b></span>
+    </div>
+    <div class="tb">
+      <span id="batt-pill" class="pill">— V</span>
+      <button id="btn-hud" class="icon-btn" type="button" title="详细状态" aria-label="详细状态">ⓘ</button>
+      <button id="btn-fs" class="icon-btn" type="button" title="全屏" aria-label="全屏" hidden>⛶</button>
+      <button id="btn-settings" class="icon-btn" type="button" title="设置" aria-label="设置">⚙</button>
+    </div>
+  </header>
+
+  <div id="modes" class="modes" role="group" aria-label="驾驶模式">
+    <button class="mode-btn" type="button" data-mode="manual">手动</button>
+    <button class="mode-btn" type="button" data-mode="auto">自动</button>
+    <button class="mode-btn" type="button" data-mode="auto_steer">自动转向</button>
+    <button class="mode-btn" type="button" data-mode="agent">智能体</button>
+  </div>
+
+  <div id="hud" class="hud">
+    <div class="r"><span>速度</span><b id="h-vw">—</b></div>
+    <div class="r"><span>帧率</span><b id="h-fps">—</b></div>
+    <div class="r"><span>模型</span><b id="h-nn">—</b></div>
+    <div class="r"><span>手柄</span><b id="h-pad">—</b></div>
+    <div class="r"><span>本机</span><b id="h-input">—</b></div>
+    <div class="r x"><span>输出</span><b id="h-out">—</b></div>
+    <div class="r x"><span>目标</span><b id="h-cmd">—</b></div>
+    <div class="r x"><span>左/右轮</span><b id="h-wheels">—</b></div>
+    <div class="r x"><span>测距</span><b id="h-tof">—</b></div>
+    <div class="r x"><span>CPU/内存</span><b id="h-sys">—</b></div>
+    <div class="r x"><span>技能</span><b id="h-skill">—</b></div>
+    <div class="r x"><span>上次录制</span><b id="h-rec">—</b></div>
+    <div class="r x"><span>遥测</span><b id="h-age">—</b></div>
+  </div>
+
+  <div id="zone-steer" class="zone">
+    <div class="stick x"><div class="track"></div><div class="knob"></div></div>
+    <div class="zone-label">转向 <b id="steer-val">0.00</b></div>
+  </div>
+  <div id="zone-throttle" class="zone">
+    <div class="stick y"><div class="track"></div><div class="knob"></div></div>
+    <div class="zone-label">油门 <b id="thr-val">0.00</b></div>
+  </div>
+
+  <button id="btn-estop" class="estop" type="button" aria-label="急停">急停<small>E-STOP</small></button>
+
+  <div id="actions" class="actions">
+    <button id="btn-rec" class="act-btn rec-btn" type="button">● 录制</button>
+    <button id="btn-clear" class="act-btn clear-btn" type="button">解除急停</button>
+  </div>
+
+  <div id="estop-banner" class="banner estop-banner" hidden>急停已锁定</div>
+  <div id="link-banner" class="banner link-banner" hidden>未连接到车，正在重连…</div>
+  <div id="rotate-hint" class="rotate-hint">横屏使用效果更好</div>
+</section>
+
+<section id="view-settings" class="view settings" hidden>
+  <header class="set-head">
+    <button id="btn-back" class="btn" type="button">← 驾驶</button>
+    <h1>设置</h1>
+    <span id="set-link" class="pill link down"><i class="dot"></i><b>—</b></span>
+    <button id="set-estop" class="btn danger" type="button">急停</button>
+  </header>
+
+  <div class="cards">
+    <section class="card" id="card-wifi">
+      <h2>WiFi <button class="btn small" type="button" data-refresh="wifi">刷新</button></h2>
+      <dl class="kv" id="wifi-status"></dl>
+      <label class="switch-row"><span>热点模式（车自己开 WiFi）</span><input type="checkbox" id="wifi-ap" class="switch"></label>
+      <div class="row"><button class="btn" type="button" id="wifi-scan">扫描网络</button></div>
+      <ul class="list" id="wifi-list"></ul>
+      <form id="wifi-form" class="form" autocomplete="off">
+        <input id="wifi-ssid" placeholder="网络名称（SSID）" autocapitalize="off" autocorrect="off" spellcheck="false">
+        <input id="wifi-psk" type="password" placeholder="密码（开放网络留空）" autocomplete="new-password">
+        <button class="btn primary" type="submit">连接</button>
+      </form>
+      <p class="hint">连接新网络后车会离开当前网络：让手机也连到同一个网络，再用车的新 IP 打开页面。</p>
+      <p class="err" id="wifi-err" hidden></p>
+    </section>
+
+    <section class="card" id="card-bt">
+      <h2>蓝牙（车上的手柄） <button class="btn small" type="button" data-refresh="bt">刷新</button></h2>
+      <ul class="list" id="bt-known"></ul>
+      <div class="row"><button class="btn" type="button" id="bt-scan">扫描附近设备</button></div>
+      <ul class="list" id="bt-found"></ul>
+      <p class="hint">扫描前先让手柄进入配对模式。这里管理的是直连车的手柄；连在手机上的手柄由浏览器直接读取，不用配对。</p>
+      <p class="err" id="bt-err" hidden></p>
+    </section>
+
+    <section class="card" id="card-config">
+      <h2>参数 <button class="btn small" type="button" data-refresh="config">刷新</button></h2>
+      <form id="cfg-form" class="cfg" autocomplete="off"></form>
+      <div class="row"><button class="btn primary" type="button" id="cfg-save">保存修改</button><span class="muted" id="cfg-state"></span></div>
+      <p class="err" id="cfg-err" hidden></p>
+    </section>
+
+    <section class="card" id="card-sessions">
+      <h2>录制会话 <button class="btn small" type="button" data-refresh="sessions">刷新</button></h2>
+      <ul class="list" id="sess-list"></ul>
+      <p class="err" id="sess-err" hidden></p>
+    </section>
+
+    <section class="card" id="card-model">
+      <h2>模型 <button class="btn small" type="button" data-refresh="model">刷新</button></h2>
+      <dl class="kv" id="model-kv"></dl>
+      <details><summary>完整信息</summary><pre id="model-json"></pre></details>
+      <div class="row"><button class="btn" type="button" id="model-reload">重新加载模型</button></div>
+      <p class="err" id="model-err" hidden></p>
+    </section>
+
+    <section class="card" id="card-info">
+      <h2>连接与本机</h2>
+      <dl class="kv" id="info-kv"></dl>
+    </section>
+
+    <section class="card" id="card-display">
+      <h2>显示与操作</h2>
+      <label class="switch-row"><span>视频铺满屏幕（裁掉边缘）</span><input type="checkbox" id="opt-cover" class="switch"></label>
+      <label class="switch-row"><span>显示详细状态</span><input type="checkbox" id="opt-hud" class="switch"></label>
+      <label class="switch-row"><span>振动反馈（安卓）</span><input type="checkbox" id="opt-vibrate" class="switch"></label>
+      <p class="hint">键盘：WASD 或方向键驾驶，空格急停，C 解除急停，R 录制，1–4 切换模式。<br>
+        浏览器手柄：左摇杆转向，RT 前进 / LT 后退（扳机不是模拟量时用右摇杆上下），A 录制，B 急停，X 自动，Y 自动转向，Start 解除急停。</p>
+    </section>
+
+    <section class="card" id="card-skill">
+      <h2>技能调试（agent 模式）</h2>
+      <div class="form">
+        <select id="skill-name" aria-label="技能"></select>
+        <textarea id="skill-args" rows="2" spellcheck="false" aria-label="参数 JSON"></textarea>
+        <div class="row"><button class="btn" type="button" id="skill-send">执行</button><button class="btn" type="button" id="skill-cancel">取消</button></div>
+      </div>
+      <p class="muted" id="skill-state">只有 agent 模式下车才会执行技能。</p>
+    </section>
+
+    <section class="card" id="card-events">
+      <h2>事件</h2>
+      <ul class="list events" id="event-list"></ul>
+    </section>
+  </div>
+</section>
+
+<div id="toasts" aria-live="polite"></div>
+</main>
+</body>
+</html>

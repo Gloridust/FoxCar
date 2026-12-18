@@ -40,3 +40,6 @@ compile_commands.json
 
 # 本地大文件工作区（SDK、虚拟环境、生成数据）
 .work/
+
+# 本机预览配置（含绝对路径）
+.claude/launch.json
