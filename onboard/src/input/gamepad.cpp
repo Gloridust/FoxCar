@@ -63,6 +63,114 @@ float norm_trigger(int v, int min, int max) {
 
 }  // namespace
 
+// ------------------------------------------------------------------ 映射
+
+void GamepadMapper::configure(const AxisQuery& query) {
+    auto setup = [&](Axis& a, int code) {
+        a = Axis();
+        AxisRange r;
+        if (code < 0 || !query(code, &r)) return;
+        a.code = code;
+        a.min = r.min;
+        a.max = r.max;
+        a.flat = r.flat;
+        a.present = true;
+    };
+    AxisRange probe;
+    // 轴编码适配：
+    //   xpad（USB）、hid-microsoft：右摇杆 RX/RY，扳机 Z/RZ
+    //   hid-generic（蓝牙 Xbox）：右摇杆 Z/RZ，扳机 GAS/BRAKE
+    gas_brake_ = query(ABS_GAS, &probe) || query(ABS_BRAKE, &probe);
+    bool rxy = query(ABS_RX, &probe) && query(ABS_RY, &probe);
+    setup(lx_, ABS_X);
+    setup(ly_, ABS_Y);
+    if (gas_brake_) {
+        setup(rt_, ABS_GAS);
+        setup(lt_, ABS_BRAKE);
+        setup(rx_, rxy ? ABS_RX : ABS_Z);
+        setup(ry_, rxy ? ABS_RY : ABS_RZ);
+    } else {
+        setup(rt_, ABS_RZ);
+        setup(lt_, ABS_Z);
+        setup(rx_, ABS_RX);
+        setup(ry_, ABS_RY);
+    }
+    raw_ = RawAxes();
+    raw_.valid = true;
+    analog_trigger_seen_ = false;
+}
+
+bool GamepadMapper::feed(int type, int code, int value, const ButtonFn& on_button) {
+    if (type == EV_ABS) {
+        bool changed = false;
+        auto stick = [&](const Axis& a, float* out, bool invert) {
+            if (a.present && code == a.code) {
+                float v = norm_stick(value, a.min, a.max, a.flat);
+                *out = invert ? -v : v;
+                changed = true;
+            }
+        };
+        stick(lx_, &raw_.lx, false);
+        stick(ly_, &raw_.ly, true);  // evdev 向上为负，统一成向上为正
+        stick(rx_, &raw_.rx, false);
+        stick(ry_, &raw_.ry, true);
+        auto trig = [&](const Axis& a, float* out) {
+            if (a.present && code == a.code) {
+                *out = norm_trigger(value, a.min, a.max);
+                if (*out > 0.1f && *out < 0.9f) analog_trigger_seen_ = true;
+                changed = true;
+            }
+        };
+        trig(lt_, &raw_.lt);
+        trig(rt_, &raw_.rt);
+        // 十字键当作数字方向，方便没有摇杆的手柄
+        if (code == ABS_HAT0X) {
+            raw_.lx = static_cast<float>(clamp(value, -1, 1));
+            changed = true;
+        }
+        return changed;
+    }
+    if (type == EV_KEY && value == 1 && on_button) {
+        switch (code) {
+            case BTN_SOUTH: on_button(GamepadButton::RecordToggle); break;
+            case BTN_EAST: on_button(GamepadButton::Estop); break;
+            case BTN_NORTH: on_button(GamepadButton::ToggleAuto); break;
+            case BTN_WEST: on_button(GamepadButton::ToggleAutoSteer); break;
+            case BTN_START: on_button(GamepadButton::EstopClear); break;
+            default: break;
+        }
+    }
+    return false;
+}
+
+void GamepadMapper::output(float* steer, float* throttle) const {
+    float trig = raw_.rt - raw_.lt;
+    float t;
+    if (analog_trigger_seen_) {
+        // 模拟扳机为主；两个扳机都松开时右摇杆 Y 也能当油门
+        t = std::fabs(trig) > 0.02f ? trig : raw_.ry;
+    } else {
+        // 还没见过扳机的中间值（数字扳机或没有扳机）：右摇杆 Y 为主
+        t = std::fabs(raw_.ry) > 0.02f ? raw_.ry : trig;
+    }
+    *steer = -raw_.lx;  // 摇杆向右为正，steer 左转为正
+    *throttle = clamp(t, -1.0f, 1.0f);
+}
+
+std::vector<int> GamepadMapper::axis_codes() const {
+    std::vector<int> codes;
+    for (const Axis* a : {&lx_, &ly_, &rx_, &ry_, &lt_, &rt_})
+        if (a->present) codes.push_back(a->code);
+    return codes;
+}
+
+std::string GamepadMapper::describe() const {
+    return std::string("右摇杆=") + (rx_.present ? "有" : "无") + " 扳机=" +
+           (rt_.present ? (gas_brake_ ? "GAS/BRAKE" : "Z/RZ") : "无");
+}
+
+// ------------------------------------------------------------------ 设备
+
 std::string Gamepad::name() const {
     std::lock_guard<std::mutex> lock(mu_);
     return name_;
@@ -105,48 +213,33 @@ bool Gamepad::open_device(const std::string& path) {
     }
     char name[128] = "gamepad";
     ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name);
-    auto setup = [&](Axis& a, int code) {
-        a = Axis();
-        if (code < 0 || !test_bit(c.abs, code)) return;
+    mapper_.configure([&](int code, GamepadMapper::AxisRange* r) {
+        if (!test_bit(c.abs, code)) return false;
         input_absinfo info{};
-        if (ioctl(fd, EVIOCGABS(code), &info) < 0) return;
-        a.code = code;
-        a.min = info.minimum;
-        a.max = info.maximum;
-        a.flat = info.flat;
-        a.present = true;
-    };
-    // 轴编码适配：
-    //   xpad（USB）：右摇杆 RX/RY，扳机 Z/RZ
-    //   hid-generic（蓝牙 Xbox）：右摇杆 Z/RZ，扳机 GAS/BRAKE
-    bool gas = test_bit(c.abs, ABS_GAS) || test_bit(c.abs, ABS_BRAKE);
-    bool rxy = test_bit(c.abs, ABS_RX) && test_bit(c.abs, ABS_RY);
-    setup(lx_, ABS_X);
-    setup(ly_, ABS_Y);
-    if (gas) {
-        setup(rt_, ABS_GAS);
-        setup(lt_, ABS_BRAKE);
-        setup(rx_, rxy ? ABS_RX : ABS_Z);
-        setup(ry_, rxy ? ABS_RY : ABS_RZ);
-    } else {
-        setup(rt_, ABS_RZ);
-        setup(lt_, ABS_Z);
-        setup(rx_, ABS_RX);
-        setup(ry_, ABS_RY);
-    }
-    // 静止时扳机读数在最小值附近；有的驱动扳机范围是 -32768..32767
+        if (ioctl(fd, EVIOCGABS(code), &info) < 0) return false;
+        r->min = info.minimum;
+        r->max = info.maximum;
+        r->flat = info.flat;
+        return true;
+    });
     {
         std::lock_guard<std::mutex> lock(mu_);
         fd_ = fd;
         name_ = name;
         path_ = path;
     }
-    raw_ = RawAxes();
-    raw_.valid = true;
-    analog_trigger_seen_ = false;
-    LOGI("手柄已连接：%s（%s）右摇杆=%s 扳机=%s", name, path.c_str(), rx_.present ? "有" : "无",
-         rt_.present ? (gas ? "GAS/BRAKE" : "Z/RZ") : "无");
+    dropping_ = false;
+    resync();  // 打开时扳机或摇杆可能已经不在中位
+    LOGI("手柄已连接：%s（%s）%s", name, path.c_str(), mapper_.describe().c_str());
     return true;
+}
+
+// 读一遍所有轴的当前值（打开设备时、内核事件缓冲溢出后）
+void Gamepad::resync() {
+    for (int code : mapper_.axis_codes()) {
+        input_absinfo info{};
+        if (ioctl(fd_, EVIOCGABS(code), &info) == 0) mapper_.feed(EV_ABS, code, info.value, nullptr);
+    }
 }
 
 void Gamepad::loop() {
@@ -159,6 +252,11 @@ void Gamepad::loop() {
             }
             connected_ = true;
             if (h_.on_connection) h_.on_connection(true, name());
+            if (h_.on_axes) {
+                float steer, throttle;
+                mapper_.output(&steer, &throttle);
+                h_.on_axes(steer, throttle, mapper_.raw());
+            }
         }
         handle_events();
         if (fd_ < 0) {
@@ -195,59 +293,26 @@ void Gamepad::handle_events() {
         int count = static_cast<int>(n / sizeof(input_event));
         for (int i = 0; i < count; i++) {
             const input_event& e = evs[i];
-            if (e.type == EV_ABS) {
-                auto stick = [&](const Axis& a, float* out, bool invert) {
-                    if (a.present && e.code == a.code) {
-                        float v = norm_stick(e.value, a.min, a.max, a.flat);
-                        *out = invert ? -v : v;
-                        axes_changed = true;
-                    }
-                };
-                stick(lx_, &raw_.lx, false);
-                stick(ly_, &raw_.ly, true);  // evdev 向上为负，统一成向上为正
-                stick(rx_, &raw_.rx, false);
-                stick(ry_, &raw_.ry, true);
-                auto trig = [&](const Axis& a, float* out) {
-                    if (a.present && e.code == a.code) {
-                        *out = norm_trigger(e.value, a.min, a.max);
-                        if (*out > 0.1f && *out < 0.9f) analog_trigger_seen_ = true;
-                        axes_changed = true;
-                    }
-                };
-                trig(lt_, &raw_.lt);
-                trig(rt_, &raw_.rt);
-                // 十字键当作数字方向，方便没有摇杆的手柄
-                if (e.code == ABS_HAT0X) {
-                    raw_.lx = static_cast<float>(e.value);
+            if (e.type == EV_SYN && e.code == SYN_DROPPED) {
+                // 内核缓冲溢出，中间的事件丢了（可能正好是松开扳机）：丢弃到下一个 SYN_REPORT，再读当前值
+                dropping_ = true;
+                continue;
+            }
+            if (dropping_) {
+                if (e.type == EV_SYN && e.code == SYN_REPORT) {
+                    dropping_ = false;
+                    resync();
                     axes_changed = true;
                 }
-            } else if (e.type == EV_KEY && e.value == 1) {
-                if (!h_.on_button) continue;
-                switch (e.code) {
-                    case BTN_SOUTH: h_.on_button(Button::RecordToggle); break;
-                    case BTN_EAST: h_.on_button(Button::Estop); break;
-                    case BTN_NORTH: h_.on_button(Button::ToggleAuto); break;
-                    case BTN_WEST: h_.on_button(Button::ToggleAutoSteer); break;
-                    case BTN_START: h_.on_button(Button::EstopClear); break;
-                    default: break;
-                }
-            } else if (e.type == EV_SYN && e.code == SYN_DROPPED) {
-                axes_changed = true;
+                continue;
             }
+            if (mapper_.feed(e.type, e.code, e.value, h_.on_button)) axes_changed = true;
         }
     }
     if (axes_changed && h_.on_axes) {
-        float trig = raw_.rt - raw_.lt;
-        float throttle;
-        if (analog_trigger_seen_) {
-            // 模拟扳机为主；两个扳机都松开时右摇杆 Y 也能当油门
-            throttle = std::fabs(trig) > 0.02f ? trig : raw_.ry;
-        } else {
-            // 还没见过扳机的中间值（数字扳机或没有扳机）：右摇杆 Y 为主
-            throttle = std::fabs(raw_.ry) > 0.02f ? raw_.ry : trig;
-        }
-        float steer = -raw_.lx;  // 摇杆向右为正，steer 左转为正
-        h_.on_axes(steer, clamp(throttle, -1.0f, 1.0f), raw_);
+        float steer, throttle;
+        mapper_.output(&steer, &throttle);
+        h_.on_axes(steer, throttle, mapper_.raw());
     }
 }
 

@@ -1,5 +1,6 @@
 // 单元测试：make test
 // 网络、录制、技能的端到端行为由 tests/e2e_sim.py 覆盖。
+#include <linux/input.h>
 #include <unistd.h>
 
 #include <cmath>
@@ -14,6 +15,7 @@
 #include "common/config.hpp"
 #include "common/util.hpp"
 #include "hal/linux_io.hpp"
+#include "input/gamepad.hpp"
 #include "net/crypto.hpp"
 #include "net/tar.hpp"
 
@@ -292,6 +294,120 @@ static void test_skills() {
     CHECK(results.size() == 2 && results[1].state == "aborted" && results[1].detail["reason"] == "estop");
 }
 
+namespace {
+// 造一个假手柄：给定有哪些轴和范围
+GamepadMapper make_pad(const std::vector<std::pair<int, GamepadMapper::AxisRange>>& axes) {
+    GamepadMapper m;
+    m.configure([&](int code, GamepadMapper::AxisRange* r) {
+        for (const auto& a : axes)
+            if (a.first == code) {
+                *r = a.second;
+                return true;
+            }
+        return false;
+    });
+    return m;
+}
+}  // namespace
+
+static void test_gamepad() {
+    float steer = 9, throttle = 9;
+    std::vector<GamepadButton> pressed;
+    auto on_button = [&](GamepadButton b) { pressed.push_back(b); };
+    {
+        // USB/xpad 式：摇杆 ±32767，扳机 Z/RZ 0..1023
+        GamepadMapper::AxisRange stick{-32768, 32767, 128}, trig{0, 1023, 0};
+        GamepadMapper m = make_pad({{ABS_X, stick}, {ABS_Y, stick}, {ABS_RX, stick}, {ABS_RY, stick},
+                                    {ABS_Z, trig}, {ABS_RZ, trig}});
+        CHECK(m.feed(EV_ABS, ABS_X, 32767, on_button));  // 左摇杆推到最右
+        m.output(&steer, &throttle);
+        CHECK_NEAR(steer, -1.0, 1e-3);  // 向右是负转向
+        CHECK_NEAR(m.raw().lx, 1.0, 1e-3);
+        m.feed(EV_ABS, ABS_X, 0, on_button);
+        m.output(&steer, &throttle);
+        CHECK(steer == 0);  // 在死区内
+        m.feed(EV_ABS, ABS_Y, -32768, on_button);  // 左摇杆向上
+        CHECK_NEAR(m.raw().ly, 1.0, 1e-3);
+        m.feed(EV_ABS, ABS_RZ, 512, on_button);  // 右扳机半程：前进一半
+        m.output(&steer, &throttle);
+        CHECK_NEAR(throttle, 0.5, 0.01);
+        CHECK_NEAR(m.raw().rt, 0.5, 0.01);
+        m.feed(EV_ABS, ABS_RZ, 0, on_button);
+        m.feed(EV_ABS, ABS_Z, 1023, on_button);  // 左扳机按到底：全速后退
+        m.output(&steer, &throttle);
+        CHECK_NEAR(throttle, -1.0, 1e-3);
+        m.feed(EV_ABS, ABS_Z, 0, on_button);
+        m.feed(EV_ABS, ABS_RY, -32768, on_button);  // 扳机都松开时右摇杆向上也能前进
+        m.output(&steer, &throttle);
+        CHECK_NEAR(throttle, 1.0, 1e-3);
+        m.feed(EV_ABS, ABS_RY, 0, on_button);
+        m.output(&steer, &throttle);
+        CHECK(throttle == 0);
+        // 十字键
+        m.feed(EV_ABS, ABS_HAT0X, -1, on_button);
+        m.output(&steer, &throttle);
+        CHECK(steer == 1.0f);
+        // 按键：只认按下，不认松开
+        m.feed(EV_KEY, BTN_EAST, 1, on_button);
+        m.feed(EV_KEY, BTN_EAST, 0, on_button);
+        m.feed(EV_KEY, BTN_SOUTH, 1, on_button);
+        m.feed(EV_KEY, BTN_START, 1, on_button);
+        CHECK(pressed.size() == 3 && pressed[0] == GamepadButton::Estop &&
+              pressed[1] == GamepadButton::RecordToggle && pressed[2] == GamepadButton::EstopClear);
+        std::vector<int> codes = m.axis_codes();
+        CHECK(codes.size() == 6);
+    }
+    {
+        // 蓝牙 hid-generic 式：摇杆 0..65535，右摇杆在 Z/RZ，扳机 GAS/BRAKE 0..1023
+        GamepadMapper::AxisRange stick{0, 65535, 0}, trig{0, 1023, 0};
+        GamepadMapper m = make_pad({{ABS_X, stick}, {ABS_Y, stick}, {ABS_Z, stick}, {ABS_RZ, stick},
+                                    {ABS_GAS, trig}, {ABS_BRAKE, trig}});
+        CHECK(m.describe().find("GAS/BRAKE") != std::string::npos);
+        m.feed(EV_ABS, ABS_X, 32768, on_button);
+        m.feed(EV_ABS, ABS_Y, 32768, on_button);
+        m.feed(EV_ABS, ABS_Z, 32768, on_button);
+        m.feed(EV_ABS, ABS_RZ, 32768, on_button);
+        m.output(&steer, &throttle);
+        CHECK(std::fabs(steer) < 0.001f && std::fabs(throttle) < 0.001f);
+        m.feed(EV_ABS, ABS_GAS, 300, on_button);  // 右扳机（GAS）一部分
+        m.output(&steer, &throttle);
+        CHECK_NEAR(throttle, 300.0 / 1023, 0.01);
+        m.feed(EV_ABS, ABS_Z, 65535, on_button);  // 右摇杆 X 不影响油门和转向
+        m.output(&steer, &throttle);
+        CHECK_NEAR(throttle, 300.0 / 1023, 0.01);
+        CHECK(std::fabs(steer) < 0.001f && m.raw().rx > 0.99f);
+        m.feed(EV_ABS, ABS_GAS, 0, on_button);
+        m.feed(EV_ABS, ABS_BRAKE, 700, on_button);
+        m.output(&steer, &throttle);
+        CHECK_NEAR(throttle, -700.0 / 1023, 0.01);
+        m.feed(EV_ABS, ABS_BRAKE, 0, on_button);
+        m.feed(EV_ABS, ABS_RZ, 0, on_button);  // 右摇杆（RZ）向上
+        m.output(&steer, &throttle);
+        CHECK_NEAR(throttle, 1.0, 1e-3);
+    }
+    {
+        // 只有数字扳机（读数只有 0 和满）的手柄：右摇杆 Y 为主
+        GamepadMapper::AxisRange stick{-32768, 32767, 0}, trig{0, 255, 0};
+        GamepadMapper m = make_pad({{ABS_X, stick}, {ABS_Y, stick}, {ABS_RX, stick}, {ABS_RY, stick},
+                                    {ABS_Z, trig}, {ABS_RZ, trig}});
+        m.feed(EV_ABS, ABS_RZ, 255, on_button);
+        m.feed(EV_ABS, ABS_RY, 16384, on_button);  // 右摇杆向下一半：后退
+        m.output(&steer, &throttle);
+        CHECK(throttle < -0.45f && throttle > -0.55f);
+        m.feed(EV_ABS, ABS_RY, 0, on_button);
+        m.output(&steer, &throttle);
+        CHECK_NEAR(throttle, 1.0, 1e-3);  // 摇杆回中，扳机还按着
+    }
+    {
+        // 没有右摇杆和扳机的简易手柄不崩溃
+        GamepadMapper::AxisRange stick{-128, 127, 0};
+        GamepadMapper m = make_pad({{ABS_X, stick}, {ABS_Y, stick}});
+        CHECK(!m.feed(EV_ABS, ABS_RZ, 100, on_button));
+        m.output(&steer, &throttle);
+        CHECK(throttle == 0);
+    }
+}
+
 int main() {
     test_crypto();
     test_config();
@@ -300,6 +416,7 @@ int main() {
     test_image();
     test_controller();
     test_skills();
+    test_gamepad();
     printf("%d 项检查，%d 项失败\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }
