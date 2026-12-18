@@ -1,0 +1,305 @@
+// 单元测试：make test
+// 网络、录制、技能的端到端行为由 tests/e2e_sim.py 覆盖。
+#include <unistd.h>
+
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "camera/image.hpp"
+#include "car/controller.hpp"
+#include "car/skills.hpp"
+#include "common/config.hpp"
+#include "common/util.hpp"
+#include "hal/linux_io.hpp"
+#include "net/crypto.hpp"
+#include "net/tar.hpp"
+
+using namespace fc;
+
+static int g_checks = 0, g_failed = 0;
+#define CHECK(cond)                                                          \
+    do {                                                                     \
+        g_checks++;                                                          \
+        if (!(cond)) {                                                       \
+            g_failed++;                                                      \
+            fprintf(stderr, "失败 %s:%d  %s\n", __FILE__, __LINE__, #cond); \
+        }                                                                    \
+    } while (0)
+#define CHECK_NEAR(a, b, tol) CHECK(std::fabs((a) - (b)) <= (tol))
+
+static void test_crypto() {
+    CHECK(sha1_hex("abc") == "a9993e364706816aba3e25717850c26c9cd0d89d");
+    CHECK(sha1_hex("") == "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+    CHECK(base64_encode("") == "");
+    CHECK(base64_encode("f") == "Zg==");
+    CHECK(base64_encode("fo") == "Zm8=");
+    CHECK(base64_encode("foo") == "Zm9v");
+    CHECK(base64_encode("foobar") == "Zm9vYmFy");
+    // RFC 6455 第 1.3 节的例子
+    CHECK(websocket_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+}
+
+static void test_config() {
+    Config c;
+    CHECK(c.get_double("v_max") > 0);
+    CHECK(c.parse("# 注释\nv_max = 0.42\n\nclosed_loop=false\n"));
+    CHECK_NEAR(c.get_double("v_max"), 0.42, 1e-9);
+    CHECK(!c.get_bool("closed_loop"));
+    CHECK(!c.parse("没有等号的行\n"));
+    CHECK(c.is_runtime("v_max"));
+    CHECK(!c.is_runtime("http_port"));
+    std::string ex = Config::example_text();
+    for (const auto& item : config_items()) CHECK(ex.find(std::string(item.key) + " = ") != std::string::npos);
+}
+
+static void test_gpio_parse() {
+    CHECK(gpio_parse("GPIO1_C4") == 52);
+    CHECK(gpio_parse("gpio1_c0") == 48);
+    CHECK(gpio_parse("GPIO4_C0") == 144);
+    CHECK(gpio_parse("GPIO1_D3") == 59);
+    CHECK(gpio_parse("56") == 56);
+    CHECK(gpio_parse("GPIO5_A0") == -1);
+    CHECK(gpio_parse("GPIO1_E0") == -1);
+    CHECK(gpio_parse("abc") == -1);
+}
+
+static void test_tar() {
+    char dir[] = "/tmp/foxcar-test-XXXXXX";
+    CHECK(mkdtemp(dir) != nullptr);
+    std::string d = dir;
+    mkdirs(d + "/s/frames");
+    write_file(d + "/s/meta.json", "{}");
+    write_file(d + "/s/frames/000000000.jpg", std::string(700, 'x'));
+    auto entries = tar_collect(d + "/s", "2026-12-20_001");
+    CHECK(entries.size() == 4);  // 两个目录 + 两个文件
+    CHECK(tar_stream_size(entries) == 512 * 4 + 512 + 1024 + 1024);
+    for (const auto& e : entries) {
+        char h[512];
+        CHECK(tar_header(e, h));
+        unsigned sum = 0;
+        for (int i = 0; i < 512; i++) sum += (i >= 148 && i < 156) ? ' ' : static_cast<unsigned char>(h[i]);
+        CHECK(strtoul(h + 148, nullptr, 8) == sum);
+        CHECK(memcmp(h + 257, "ustar", 5) == 0);
+    }
+    int64_t total = 0;
+    CHECK(tar_write(entries, [&](const char*, size_t n) {
+        total += static_cast<int64_t>(n);
+        return true;
+    }));
+    CHECK(total == tar_stream_size(entries));
+    TarEntry longname;
+    longname.name = std::string(120, 'a') + "/" + std::string(50, 'b');
+    char h[512];
+    CHECK(tar_header(longname, h));
+    remove_tree(d);
+}
+
+static void test_image() {
+    const int w = 64, h = 32;
+    std::vector<uint8_t> rgb(w * h * 3);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            uint8_t* p = &rgb[(y * w + x) * 3];
+            p[0] = static_cast<uint8_t>(x * 4);
+            p[1] = static_cast<uint8_t>(y * 8);
+            p[2] = static_cast<uint8_t>(128);
+        }
+    Nv12Image nv;
+    rgb_to_nv12(rgb.data(), w, h, &nv);
+    std::vector<uint8_t> back(w * h * 3);
+    nv12_to_rgb(nv.view(), back.data());
+    double err = 0;
+    for (size_t i = 0; i < rgb.size(); i++) err += std::fabs(static_cast<double>(rgb[i]) - back[i]);
+    err /= rgb.size();
+    CHECK(err < 4.0);
+    // 纯色图：半分辨率转换与全分辨率一致
+    std::vector<uint8_t> flat(w * h * 3);
+    for (size_t i = 0; i < flat.size(); i += 3) flat[i] = 200, flat[i + 1] = 60, flat[i + 2] = 30;
+    rgb_to_nv12(flat.data(), w, h, &nv);
+    std::vector<uint8_t> half((w / 2) * (h / 2) * 3), full(w * h * 3);
+    nv12_to_rgb_half(nv.view(), half.data(), (w / 2) * 3);
+    nv12_to_rgb(nv.view(), full.data());
+    CHECK(memcmp(half.data(), full.data(), 3) == 0);
+    CHECK(std::abs(half[0] - 200) <= 3 && std::abs(half[1] - 60) <= 3 && std::abs(half[2] - 30) <= 3);
+    // 裁剪
+    Nv12View c = nv12_crop(nv.view(), 4, 2, 32, 16);
+    CHECK(c.w == 32 && c.h == 16 && c.y == nv.view().y + 2 * w + 4);
+    std::vector<uint8_t> jpg;
+    CHECK(jpeg_encode_nv12(nv.view(), 80, &jpg) && jpg.size() > 100 && jpg[0] == 0xFF && jpg[1] == 0xD8);
+}
+
+namespace {
+struct Rig {
+    Config cfg;
+    std::vector<std::pair<std::string, std::string>> events;
+    Controller ctrl{cfg};
+    int64_t t = 1000000000LL;
+    Rig() {
+        cfg.set("closed_loop", "false");
+        ctrl.reload_params();
+        ctrl.set_event_handler([this](const std::string&, const std::string& code, const std::string& msg) {
+            events.push_back({code, msg});
+        });
+    }
+    Controller::Output step(int n = 1, double batt = 12.0) {
+        Controller::Output o;
+        for (int i = 0; i < n; i++) {
+            t += 20000000LL;
+            o = ctrl.update(t, false, 0, 0, true, batt);
+        }
+        return o;
+    }
+    bool has_event(const std::string& code) const {
+        for (const auto& e : events)
+            if (e.first == code) return true;
+        return false;
+    }
+};
+}  // namespace
+
+static void test_controller() {
+    {
+        Rig r;
+        RawAxes raw;
+        r.ctrl.human_input(Source::Web, 0, 1.0f, raw, r.t);
+        auto o = r.step();
+        CHECK(o.enable && o.pwm_l > 0 && o.pwm_r > 0);
+        ControlState s = r.ctrl.state();
+        CHECK(s.src == Source::Web && s.throttle == 1.0f);
+        CHECK(s.cmd_v < 0.5 && s.cmd_v > 0);  // 斜坡：一拍只能加速 accel_max*dt
+        for (int i = 0; i < 10; i++) {
+            r.ctrl.human_input(Source::Web, 0, 1.0f, raw, r.t);
+            o = r.step();
+        }
+        s = r.ctrl.state();
+        CHECK_NEAR(s.cmd_v, 0.33, 0.02);  // 1.5 m/s^2 * 0.22 s
+        CHECK(o.pwm_l <= 0.8 + 1e-9);
+        // 看门狗：0.3 秒没有新指令
+        r.step(20);
+        s = r.ctrl.state();
+        CHECK(s.watchdog && s.cmd_v == 0 && s.throttle == 0);
+        CHECK(r.has_event("watchdog"));
+    }
+    {
+        Rig r;
+        RawAxes raw;
+        r.ctrl.human_input(Source::Web, 1.0f, 0, raw, r.t);  // 原地左转
+        auto o = r.step(5);
+        CHECK(o.pwm_r > 0 && o.pwm_l < 0);
+        r.ctrl.set_estop(true);
+        r.ctrl.human_input(Source::Web, 1.0f, 1.0f, raw, r.t);
+        o = r.step();
+        CHECK(!o.enable && o.pwm_l == 0 && o.pwm_r == 0);
+        CHECK(r.ctrl.state().steer == 0);
+    }
+    {
+        // 手柄优先于网页
+        Rig r;
+        RawAxes raw;
+        r.ctrl.set_gamepad_connected(true);
+        r.ctrl.human_input(Source::Gamepad, 0, 0.5f, raw, r.t);
+        r.ctrl.human_input(Source::Web, 0, -0.5f, raw, r.t);
+        r.step();
+        CHECK(r.ctrl.state().src == Source::Gamepad && r.ctrl.state().throttle == 0.5f);
+        // 手柄松开时网页生效
+        r.ctrl.human_input(Source::Gamepad, 0, 0, raw, r.t);
+        r.ctrl.human_input(Source::Web, 0, -0.5f, raw, r.t);
+        r.step();
+        CHECK(r.ctrl.state().src == Source::Web && r.ctrl.state().throttle == -0.5f);
+        // 手柄断开不算超时（手柄状态是持续的），但断开后清零
+        r.ctrl.set_gamepad_connected(false);
+        r.step(20);
+        CHECK(r.ctrl.state().throttle == 0);
+    }
+    {
+        // auto_steer：方向来自模型，油门来自人；只有打方向才算接管
+        Rig r;
+        RawAxes raw;
+        r.ctrl.set_mode(Mode::AutoSteer);
+        NnOutput nn;
+        nn.valid = true;
+        nn.steer = 0.3f;
+        nn.throttle = 0.9f;
+        r.ctrl.nn_input(nn, r.t);
+        r.ctrl.human_input(Source::Web, 0, 0.6f, raw, r.t);
+        r.step();
+        ControlState s = r.ctrl.state();
+        CHECK(s.steer == 0.3f && s.throttle == 0.6f && !s.takeover);
+        r.ctrl.nn_input(nn, r.t);
+        r.ctrl.human_input(Source::Web, -0.5f, 0.6f, raw, r.t);
+        r.step();
+        s = r.ctrl.state();
+        CHECK(s.takeover && s.steer == -0.5f);
+        // 松手 1 秒后交还
+        for (int i = 0; i < 60; i++) {
+            r.ctrl.nn_input(nn, r.t);
+            r.ctrl.human_input(Source::Web, 0, 0.6f, raw, r.t);
+            r.step();
+        }
+        s = r.ctrl.state();
+        CHECK(!s.takeover && s.steer == 0.3f);
+        // 模型超时 → 停车
+        r.step(20);
+        CHECK(r.ctrl.state().watchdog);
+    }
+    {
+        // 电池：持续低于截止电压 3 秒后断电
+        Rig r;
+        RawAxes raw;
+        Controller::Output o;
+        for (int i = 0; i < 300; i++) {
+            r.ctrl.human_input(Source::Web, 0, 0.5f, raw, r.t);
+            o = r.step(1, 9.0);
+        }
+        CHECK(!o.enable && r.ctrl.state().battery_cut && r.has_event("battery_cutoff"));
+        CHECK(r.has_event("battery_low"));
+    }
+}
+
+static void test_skills() {
+    SkillRunner sk;
+    std::string err;
+    CHECK(!sk.start("a", "fly", {}, &err));
+    CHECK(!sk.start("a", "drive_for", {{"distance_m", 9}}, &err));
+    CHECK(sk.start("a", "drive_for", {{"distance_m", 0.2}, {"speed", 0.2}}, &err));
+    std::vector<SkillResult> results;
+    sk.set_result_handler([&](const SkillResult& r) { results.push_back(r); });
+    // 用理想运动学模拟：指令即速度
+    SkillRunner::Ctx c;
+    c.mode = Mode::Agent;
+    c.v_max = 0.5;
+    c.w_max = 3.0;
+    c.odom.measured = true;
+    for (int i = 0; i < 500 && sk.busy(); i++) {
+        c.now += 20000000LL;
+        SkillRunner::Cmd cmd = sk.step(c);
+        double v = cmd.throttle * c.v_max, w = cmd.steer * c.w_max;
+        c.odom.distance += v * 0.02;
+        c.odom.heading_total += w * 0.02;
+        c.odom.pose.theta = wrap_angle(c.odom.pose.theta + w * 0.02);
+    }
+    CHECK(results.size() == 1 && results[0].state == "succeeded");
+    CHECK_NEAR(c.odom.distance, 0.2, 0.01);
+    // 急停中止
+    CHECK(sk.start("b", "turn", {{"angle_deg", 180}}, &err));
+    c.now += 20000000LL;
+    sk.step(c);
+    c.estop = true;
+    sk.step(c);
+    CHECK(results.size() == 2 && results[1].state == "aborted" && results[1].detail["reason"] == "estop");
+}
+
+int main() {
+    test_crypto();
+    test_config();
+    test_gpio_parse();
+    test_tar();
+    test_image();
+    test_controller();
+    test_skills();
+    printf("%d 项检查，%d 项失败\n", g_checks, g_failed);
+    return g_failed ? 1 : 0;
+}

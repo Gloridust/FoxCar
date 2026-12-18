@@ -37,3 +37,6 @@ compile_commands.json
 .idea/
 .DS_Store
 *.swp
+
+# 本地大文件工作区（SDK、虚拟环境、生成数据）
+.work/
