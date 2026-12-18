@@ -89,7 +89,7 @@ void set_realtime(int prio, const char* what) {
 
 }  // namespace
 
-App::App(Config& cfg, bool sim) : cfg_(cfg), sim_(sim), ctrl_(cfg), recorder_(cfg.get("data_dir")) {}
+App::App(Config& cfg, bool sim) : cfg_(cfg), sim_(sim), ctrl_(cfg), recorder_(cfg.get("data_dir"), cfg.get_int("record_min_free_mb")) {}
 
 App::~App() { stop(); }
 

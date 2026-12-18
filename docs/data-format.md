@@ -2,14 +2,16 @@
 
 ## 录制数据
 
-板端每次录制生成一个会话目录，PC 上同步后放在 `data/<会话名>/`，结构不变。
+板端每次录制生成一个会话目录，默认在 `/opt/foxcar/data/`（系统分区，约 5GB 可用）。PC 上同步后放在 `data/<会话名>/`，结构不变。
 
 ```
 <会话名>/                     例如 2026-12-20_001
   meta.json                   会话信息
   log.jsonl                   每帧一行
-  frames/000000000.jpg        图像帧，编号从 0 连续递增
+  frames/000000000.jpg        图像帧，320x192，质量 85，编号从 0 连续递增
 ```
+
+下载：`GET /api/sessions/<id>.tar`，或 `host/foxcar_client.py` 的 `download_session()`。
 
 ### meta.json
 
@@ -22,14 +24,23 @@
   "created_wall": "2026-12-20T10:31:05+08:00",
   "created_mono_ns": 123456789000,
   "software": {"foxcar": "0.1.0", "git": "e41029d"},
-  "camera": {"sensor": "SC3336", "width": 320, "height": 192, "fps": 20, "crop": [72, 0, 2232, 1296], "hfov_deg": null},
-  "vehicle": {"wheel_diameter_m": 0.065, "track_width_m": 0.163, "v_max": 0.5, "w_max": 3.0, "counts_per_rev": 211.2},
-  "notes": ""
+  "camera": {"sensor": "SC3336", "width": 320, "height": 192, "fps": 20,
+             "crop": [105, 13, 2199, 1270], "hfov_deg": null, "jpeg": "hw"},
+  "vehicle": {"wheel_diameter_m": 0.065, "track_width_m": 0.163, "v_max": 0.5, "w_max": 3.0,
+              "counts_per_rev": 211.2, "encoders": true},
+  "notes": "",
+  "frames": 1203,
+  "dropped": 0,
+  "duration_s": 60.2,
+  "ended_wall": "2026-12-20T10:32:05+08:00"
 }
 ```
 
-- `camera.crop` 是从传感器原图（2304×1296）裁出的区域 `[x0, y0, x1, y1]`，再缩放到 `width × height`。默认裁成 5:3，与模型输入比例一致。
+- `camera.crop` 是图像在传感器原图（2304×1296）上对应的区域 `[x0, y0, x1, y1]`。板上的做法是 ISP 先把全视场缩到 352×198，再从中间裁 320×192，比例 5:3，和模型输入一致。仿真车的值不同，以文件为准。
+- `camera.hfov_deg` 在标定前是 `null`。
+- `camera.jpeg`：`hw` 是硬件编码器，`sw` 是软件编码（硬件不可用时的退路，色彩一致，只是慢）。
 - `vehicle` 是录制时的参数快照，标定改了以后旧数据仍能正确换算。
+- 最后四个字段在停止录制时写入。`dropped` 是写盘来不及而丢掉的帧数，丢帧不占编号，所以帧号仍然连续。
 
 ### log.jsonl
 
@@ -42,7 +53,7 @@
  "cmd_v":0.175,"cmd_w":0.36,
  "v_l":0.16,"v_r":0.19,"v":0.175,"w":0.18,
  "enc_l":10234,"enc_r":10310,"pwm_l":0.31,"pwm_r":0.35,
- "raw":{"lx":0.12,"ly":0.0,"rx":0.0,"ry":0.0,"lt":0.0,"rt":0.35},
+ "raw":{"lx":-0.12,"ly":0.0,"rx":0.0,"ry":0.0,"lt":0.0,"rt":0.35},
  "nn_steer":null,"nn_throttle":null,"nn_blocked":null,
  "battery_v":11.8,"tof_mm":null,"stall":false,"event":null}
 ```
@@ -50,36 +61,58 @@
 | 字段 | 含义 |
 | --- | --- |
 | `i` | 帧序号，与文件名一致 |
-| `t_ns` | 图像曝光时间戳（`CLOCK_MONOTONIC` 纳秒）；拿不到曝光时间时用取帧时间 |
+| `t_ns` | 图像时间戳（`CLOCK_MONOTONIC` 纳秒）；拿不到曝光时间时用取帧时间 |
 | `mode`、`src`、`takeover` | 当时的模式、生效来源、是否人工接管 |
-| `steer`、`throttle` | **训练标签**：最终生效的归一化指令（人工驾驶时就是人的输入） |
+| `steer`、`throttle` | 最终生效的归一化指令。是不是训练标签要看 `src`，见下文 |
 | `cmd_v`、`cmd_w` | 换算后的目标线速度、角速度 |
 | `v_l`、`v_r`、`v`、`w` | 编码器实测的左右轮速度和车体线速度、角速度 |
 | `enc_l`、`enc_r` | 编码器累计计数 |
 | `pwm_l`、`pwm_r` | 实际输出的占空比，带符号 |
-| `raw` | 手柄或网页的原始轴值 |
-| `nn_*` | 模型在这一帧的输出，没跑模型时为 `null` |
+| `raw` | 手柄或网页的原始轴值。`lx`、`rx` 向右为正，`ly`、`ry` 向上为正，所以 `steer = −lx` |
+| `nn_*` | 模型在这一帧的输出（受阻是概率），没加载模型时为 `null` |
 | `battery_v`、`tof_mm`、`stall` | 电池电压、前向测距、堵转标志 |
-| `event` | 这一帧发生的事件，例如 `"stall"`、`"estop"`，平时为 `null` |
+| `event` | 这一帧发生的事件代码，例如 `"stall"`、`"estop"`，平时为 `null` |
 
-**标签对齐**：`steer`、`throttle` 取该帧时间戳时刻生效的指令。人的反应有延迟，训练时可以把标签整体往后错几帧，由训练脚本参数控制，录制端不做处理。
+**哪些帧能当训练标签。** 只有人在开车的帧，`steer`、`throttle` 才是标签：
+
+- `src` 是 `gamepad` 或 `web`：可以用。其中 `takeover=true` 的帧是人在纠正模型，最有价值（DAgger）。
+- `mode` 是 `auto` 且没接管：`steer`、`throttle` 就是模型自己的输出，不能当标签，否则模型会学自己的错误。
+- `mode` 是 `auto_steer` 且没接管：油门来自人，转向来自模型，只能用油门。
+- `mode` 是 `agent`：指令来自技能执行器，不当驾驶标签。
+
+受阻标签从已有字段推出：`tof_mm` 小于阈值，或者堵转事件之前的若干帧，记为受阻；没装测距又没堵转的帧记为未知，不计这一项损失。具体规则见 `train/foxdata.py`。
+
+**标签对齐。** `steer`、`throttle` 取该帧时间戳时刻生效的指令。人的反应有延迟，训练时可以把标签整体往后错几帧（训练参数 `label_shift`），录制端不做处理。
 
 ## 模型
 
-部署到板端的模型是两个文件：
+部署到板端的模型是两个文件，默认路径 `/userdata/foxcar/models/pilot.rknn`：
 
 ```
-models/<名字>.rknn            NPU 模型
-models/<名字>.json            说明文件
+<名字>.rknn            NPU 模型（rknn-toolkit2 1.6.0 转换，和板上的 librknnmrt 1.6.0 一致）
+<名字>.json            说明文件
 ```
 
 ### 输入输出约定
 
 | 张量 | 形状 | 说明 |
 | --- | --- | --- |
-| 输入 `image` | `[1, 96, 160, 3]` uint8，NHWC，RGB | 录制图像缩放到 160×96。归一化（除以 255）写在模型里，板端直接喂原始像素 |
-| 输入 `aux` | `[1, 4]` float | `[v / v_max, w / w_max, 上一帧 steer, 上一帧 throttle]`。说明文件里 `aux_enabled=false` 时板端喂全零 |
-| 输出 | `[1, 3]` float | `[steer, throttle, blocked_logit]`：前两个经过 tanh，范围 [-1, 1]；第三个是「前方受阻」的 logit，sigmoid 后是概率 |
+| 输入 `image` | `[1, 96, 160, 3]` uint8，NHWC，RGB | 原始像素。除以 255 由转换时的 `mean=0`、`std=255` 做进模型 |
+| 输入 `aux`（可选） | `[1, 4, 1, 1]` float | `[v / v_max, w / w_max, 上一帧 steer, 上一帧 throttle]`。说明文件里 `aux_enabled=false` 时板端喂全零 |
+| 输出 `out` | `[1, 3, 1, 1]` float | `tanh([steer, throttle, blocked])`，都在 [-1, 1]。受阻概率 = (y + 1) / 2 |
+
+为什么都是 4 维：RV1106 的运行时只稳定支持 4 维输入输出，所以模型头用 1×1 卷积，不用全连接层。
+
+板端要求：1 到 2 个输入、1 个输出，输出至少 3 个元素。以图像为主输入，`aux` 是可选的第二个输入。
+
+### 预处理
+
+训练和部署必须一致：
+
+- **板端：** 摄像头给出 NV12 320×192。亮度做 2×2 平均降到 160×96，色度本来就是 160×96，直接用，再按 JFIF 全范围 BT.601 转 RGB。代码在 `onboard/src/camera/image.cpp` 的 `nv12_to_rgb_half`。
+- **训练：** 录制的 JPEG 用 Pillow 解成 RGB，再 `Image.reduce(2)`，也就是 2×2 平均。不要用双线性或带抗混叠的缩放。代码在 `train/foxdata.py` 的 `load_frame`。
+
+两条路在同一模型上的输出差：平均 0.0003（转向），用 `onboard/tests/npu_parity.py` 测得，见 [evaluation.md](evaluation.md)。
 
 ### 说明文件
 
@@ -89,14 +122,15 @@ models/<名字>.json            说明文件
   "name": "pilot_v1",
   "created": "2026-12-20T11:00:00+08:00",
   "input": {"width": 160, "height": 96, "format": "RGB", "layout": "NHWC"},
-  "aux_enabled": true,
-  "outputs": ["steer", "throttle", "blocked_logit"],
+  "aux_enabled": false,
+  "outputs": ["steer", "throttle", "blocked"],
+  "blocked_activation": "tanh01",
   "v_max": 0.5,
   "w_max": 3.0,
   "label_shift_frames": 0,
-  "train": {"sessions": ["2026-12-20_001"], "frames": 12000, "val_loss": 0.031},
-  "quantization": {"dtype": "int8", "calibration_frames": 200}
+  "train": {"sessions": ["2026-12-20_001"], "frames": 12000, "val_loss": 0.031}
 }
 ```
 
-板端加载时校验 `schema`、输入尺寸和 `v_max`，不一致就拒绝加载并发 `event`。
+- `blocked_activation`：`tanh01` 表示第三个输出是 tanh 值，概率 = (y + 1) / 2；`sigmoid` 表示它是 logit。
+- 板端加载时校验 `schema`、输入尺寸和 `v_max`，不一致就拒绝加载，并发 `model` 事件。换了 `v_max` 要重新训练或改说明文件，因为油门的含义是 `v_max` 的比例。

@@ -7,8 +7,10 @@ http_port = 8080
 portal_port = 80
 # 遥控网页目录
 web_root = /usr/share/foxcar/web
-# 录制数据目录（建议放在空间大的分区，例如 /root/foxcar/data）
-data_dir = /userdata/foxcar/data
+# 录制数据目录。放在 6GB 的系统分区；/userdata 只有 256MB，只够录几分钟
+data_dir = /opt/foxcar/data
+# 剩余空间低于这个值就停止录制（给系统留余量）
+record_min_free_mb = 300
 # 驾驶模型，旁边需有同名 .json 说明文件
 model_path = /userdata/foxcar/models/pilot.rknn
 # 车辆名称，写入录制数据

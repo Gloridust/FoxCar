@@ -29,7 +29,8 @@ public:
         bool active = false;
     };
 
-    explicit Recorder(std::string data_dir);
+    // min_free_mb：剩余空间低于这个值就停止录制（录制目录在系统分区上时要留足余量）
+    Recorder(std::string data_dir, int64_t min_free_mb);
     ~Recorder();
     void set_event_handler(EventFn fn) { on_event_ = std::move(fn); }
 
@@ -61,6 +62,7 @@ private:
     std::string next_session_id() const;
 
     std::string dir_;
+    int64_t min_free_bytes_;
     EventFn on_event_;
     mutable std::mutex mu_;
     std::condition_variable cv_;

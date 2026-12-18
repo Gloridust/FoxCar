@@ -3,6 +3,7 @@
 #include <sys/statvfs.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 
@@ -13,10 +14,10 @@ namespace fc {
 
 namespace {
 const size_t kMaxQueue = 40;               // 约 2 秒的帧
-const int64_t kMinFreeBytes = 64LL << 20;  // 剩余空间低于 64MB 停止录制
 }  // namespace
 
-Recorder::Recorder(std::string data_dir) : dir_(std::move(data_dir)) {}
+Recorder::Recorder(std::string data_dir, int64_t min_free_mb)
+    : dir_(std::move(data_dir)), min_free_bytes_(std::max<int64_t>(min_free_mb, 16) << 20) {}
 
 Recorder::~Recorder() { stop(); }
 
@@ -65,7 +66,7 @@ bool Recorder::start(nlohmann::ordered_json meta, std::string* session_id, std::
         return false;
     }
     int64_t free_b = free_bytes();
-    if (free_b >= 0 && free_b < kMinFreeBytes * 2) {
+    if (free_b >= 0 && free_b < min_free_bytes_ * 2) {
         if (err) *err = "存储空间不足（剩余 " + std::to_string(free_b >> 20) + "MB）";
         return false;
     }
@@ -188,7 +189,7 @@ void Recorder::writer_loop() {
         if (now - last_space_check > 5000000000LL) {
             last_space_check = now;
             int64_t free_b = free_bytes();
-            if (free_b >= 0 && free_b < kMinFreeBytes) {
+            if (free_b >= 0 && free_b < min_free_bytes_) {
                 reason = "存储空间不足，已停止录制";
                 break;
             }
