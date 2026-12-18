@@ -46,6 +46,10 @@ TARGET_LIBS  := -L$(RKMPI)/lib/uclibc -Wl,-rpath-link,$(RKMPI)/lib/uclibc \
 
 HOST_OBJS   := $(HOST_SRCS:%.cpp=build/host/%.o)
 TARGET_OBJS := $(TARGET_SRCS:%.cpp=build/target/%.o)
+# 各可执行文件自己的 main 所在的目标文件；它们的 .d 也要包含，否则改了头文件不会重编，
+# 新旧对象布局不一致（例如 App 多了字段），会在栈上写出界
+HOST_MAIN_OBJS   := build/host/src/main.o build/host/tests/tests.o build/host/bench/bench.o
+TARGET_MAIN_OBJS := build/target/src/main.o build/target/bench/bench.o
 
 .PHONY: all host target test dist clean
 all: host
@@ -92,4 +96,4 @@ dist: target
 clean:
 	rm -rf build
 
--include $(HOST_OBJS:.o=.d) $(TARGET_OBJS:.o=.d)
+-include $(HOST_OBJS:.o=.d) $(TARGET_OBJS:.o=.d) $(HOST_MAIN_OBJS:.o=.d) $(TARGET_MAIN_OBJS:.o=.d)
