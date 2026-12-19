@@ -101,6 +101,8 @@ python -m pytest            # 约 170 个测试，几十秒
 
 测试期间任何非本机的网络连接和 DNS 查询都会直接报错（`tests/conftest.py`），所以测试不可能调用真实 API。覆盖：箭头几何、参数校验与截断、任务循环（成功、技能失败、技能卡死、急停、人工接管、断线、模型超时、任务超时、Ctrl+C 取消、各种模型错误）、`reasoning_content` 原样回传、token 与费用统计、语音文件检查、命令行。
 
+其余测试连的都是上面的 Python 假车。`tests/test_real_daemon.py` 改连真正的板端守护进程（仿真模式 `onboard/build/host/foxcar --sim`，模型仍是假的）：每种动作工具各执行一次，检查守护进程报告的距离、角度和单位与请求一致，画面是守护进程给的 JPEG，结束时车停着。没编译守护进程时跳过，先执行 `cd onboard && make host`。
+
 ## 图上的箭头
 
 - 相机按理想针孔模型处理：水平视场角 `hfov`、下倾角 `pitch`、离地高度 `h`。地面上方位角 β、距离 d 的点投影到图像上，箭头从画面底部中央画到这个点（默认 d = 1 米）
@@ -186,7 +188,7 @@ runs/20261219-064249_cac4c0/
 - **语音识别的返回格式**：没有文档，按 `text`、`transcript`、`result`、`data`、`segments` 依次查找
 - **价格区间的含义和非高峰时段**：见上一节
 - **`low` 清晰度的图像 token 数**：只知道每张图最多 1024 token
-- **协议细节**：protocol.md 没写下面几点。假车按 2026-12-19 时 `onboard/src`（`app.cpp`、`car/skills.cpp`，仍在开发）的行为实现，板端代码改了要同步，否则测试发现不了不一致：
+- **协议细节**：protocol.md 没写下面几点。假车按 2026-12-19 时 `onboard/src`（`app.cpp`、`car/skills.cpp`，仍在开发）的行为实现，板端代码改了要同步，否则只有 `tests/test_real_daemon.py` 能发现不一致：
   - `head_to` 的 `bearing_deg` 正值是左（和 `turn` 一致）
   - `skill_result` 的 `detail.reason`：`not_agent_mode`、`estop`、`takeover`、`mode_changed`、`replaced`、`cancelled`、`stall`、`blocked`、`timeout`、`no_model`，另有 `traveled_m`、`turned_deg`、`elapsed_s`。意图层把 `succeeded` 以外的状态都当失败，原样把 `detail` 交给模型；`reason` 为 `estop`、`takeover`、`mode_changed` 时结束任务
   - 不在 `agent` 模式时收到技能：立即返回 `failed`/`not_agent_mode`。意图层会先切到 `agent` 模式并等遥测确认
