@@ -207,7 +207,7 @@ foxcar 在运行（`/var/log/foxcar.log`）。
 
 1. **插在 USB-A 口，USB-C 不供电。** Ultra W 的 USB-A 和 USB-C 共用一个 USB 控制器，中间有切换芯片：USB-C 有电时接通 USB-C，没电时才接通 USB-A（[Luckfox wiki 的 USB 页](https://wiki.luckfox.com/Luckfox-Pico-Ultra/USB)）。所以车上要用排针 5V 供电（UBEC）。排针供电还没在板上确认，见 [docs/hardware.md](../docs/hardware.md)。
 2. **USB 切到主机模式。** 出厂是设备模式，给电脑提供 adb 和 USB 网卡。切换方法：在板上运行 `luckfox-config`，选 Advanced Options → USB → host，重启生效。用 `cat /sys/devices/platform/ff3e0000.usb2-phy/otg_mode` 查看，应显示 `host`。切过去以后 USB 线连电脑就没有 adb 了，要通过 WiFi 用 ssh 登录（或接串口）。切回来同样在 luckfox-config 里选 peripheral。
-3. **文件系统是 exFAT、FAT32 或 ext4。** 出厂系统没有 NTFS 驱动。推荐 exFAT：比 FAT32 快，Windows 和 Linux 都能直接读。
+3. **文件系统是 ext4、exFAT 或 FAT32。** 出厂系统没有 NTFS 驱动。只在 Linux 上读的话用 ext4：最快、不分段、有日志，适合直接断电的车。要在 Windows 上读就用 exFAT。不要用 FAT32：它最慢，CPU 占用是 exFAT 的两倍（实测数据见 data-format.md）。
 
 装好后（install-stock.sh 的 scripts 和 config 两部分），插上 U 盘会自动挂到 `/mnt/udisk`，拔掉自动卸载，日志在 syslog（标签 `foxcar-udisk`）。手动挂到 `/mnt/udisk` 也会被用上。
 
@@ -218,13 +218,14 @@ foxcar 在运行（`/var/log/foxcar.log`）。
 - **拔 U 盘前先停止录制。** 录制中拔盘会停止录制，网页报错。已经写进去的帧和日志可用，那一段的 `meta.json` 不完整。
 - **关电前先停止录制。** 车是直接断电关机的，FAT/exFAT 没有日志。录 U 盘时守护进程每 5 秒落盘一次，断电最多丢最后几秒。
 - **挂载不能加 `flush`。** vfat 的 flush 选项让每关闭一个文件就等最多 100ms，板上实测每秒只能写 2–3 个文件，而录制每秒要写 20 个。
-- **FAT32/exFAT 上每 1800 帧（约 90 秒）分一段。** 原因和实测数据见 data-format.md。
+- **FAT32/exFAT 上每 1800 帧（约 90 秒）分一段。** 原因、实测数据和 CPU 占用见 data-format.md。
+- **停止录制不等写盘。** 停止后剩下的帧写完、落盘，才发出 `record_stop` 事件。U 盘慢的时候收尾要好几秒，这样手柄和网页的控制指令不会被卡住。
 
 板上验证过（2026-12-19，用回环设备挂的 FAT32 和 exFAT 镜像代替 U 盘）：
 
 - `foxcar-udisk`：能挂 vfat 和 exfat；已经挂着一个盘时不重复挂；拔出时只卸载自己挂的；拒绝非法设备名。
 - 守护进程（仿真模式）录到 FAT32：
-  - 按 200 帧一段分段，没有丢帧，`continued_from` 正确，tar 下载完整。
+  - 按 200 帧一段分段，没有丢帧，`continued_from` 正确，tar 下载完整。注意仿真模式在板上靠 CPU 画画面，只有约 4 帧/秒，所以这里不能说明 20 帧/秒不丢帧；速度看上面的文件创建实测。
   - 录制中卸载：发出 `record_stopped`，守护进程继续运行，挂载点底下的目录没有被写入。
   - 卸载后再录存到车上；重新挂上后录回 U 盘，编号连续。
 

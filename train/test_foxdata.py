@@ -170,6 +170,29 @@ def test_flip_augment():
     assert torch.allclose(a2[:, 0], aux[:, 0]) and torch.allclose(a2[:, 3], aux[:, 3])
 
 
+def test_damaged_tail():
+    """断电或拔 U 盘留下的会话：meta 没有结束字段、最后一行写了一半、末尾的图像是空的或不完整。"""
+    with tempfile.TemporaryDirectory() as t:
+        d = _session(Path(t), [_row(i) for i in range(10)])
+        lines = (d / "log.jsonl").read_text().splitlines()
+        (d / "log.jsonl").write_text("\n".join(lines[:-1]) + "\n" + lines[-1][:40])
+        (d / "frames/000000008.jpg").write_bytes(b"")
+        jpg = (d / "frames/000000007.jpg").read_bytes()
+        (d / "frames/000000007.jpg").write_bytes(jpg[: len(jpg) // 2])
+        idx = build_index([d])
+        assert len(idx) == 7, len(idx)
+        assert idx.stats["missing_jpg"] == 1 and idx.stats["bad_jpg"] == 1, idx.stats
+        for f in idx.frames:
+            load_frame(f)
+        # 中间的行坏了是真问题，要报错
+        (d / "log.jsonl").write_text(lines[0] + "\n{坏\n" + lines[1] + "\n")
+        try:
+            build_index([d])
+            raise AssertionError("中间行损坏应当报错")
+        except ValueError:
+            pass
+
+
 if __name__ == "__main__":
     for name, f in list(globals().items()):
         if name.startswith("test_") and callable(f):

@@ -70,7 +70,10 @@ public:
 
     // meta 里由调用方填好 car_id、sim、software、camera、vehicle；session 与时间由这里补上
     bool start(nlohmann::ordered_json meta, StartInfo* info, std::string* err);
-    void stop();
+    // 请求停止后立即返回：剩下的帧写完、落盘后，写盘线程发 record_stop 事件，active() 才变成 false。
+    // U 盘慢的时候收尾要好几秒，不能卡住调用它的手柄线程和网络线程（急停、驾驶指令也从那里来）
+    void request_stop();
+    void stop();  // 停止并等写盘线程结束（退出程序时用）
     bool active() const { return active_.load(); }
     std::string session() const;
     std::string storage() const;  // 正在录制（或上一次录制）的存储
@@ -108,6 +111,7 @@ private:
     std::vector<Root> roots() const;  // 能列出会话的存储（U 盘只读挂载时也列出）
     void writer_loop();
     std::string next_session_id() const;
+    void remember_session(const std::string& id) const;
     bool open_session(const Target& t, const nlohmann::ordered_json& meta, StartInfo* info, std::string* err);
     int64_t min_free_for(const std::string& storage) const {
         return storage == "usb" ? kUsbMinFreeBytes : min_free_bytes_;

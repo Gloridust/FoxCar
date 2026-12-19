@@ -632,6 +632,28 @@ static void test_recorder_storage() {
     mounts = "/dev/root / ext4 rw 0 0\n/dev/sda1 " + usb + " ext4 rw 0 0\n";
     Recorder::StartInfo f;
     CHECK(record(10, &f, &err) && f.storage == "usb" && r.session() == f.session && r.frames() == 10);
+
+    // .last_session 每个日期记一行：板子时间在两个日期之间来回跳，编号也不会从 1 重来
+    remove_tree(usb + "/foxcar");
+    remove_tree(internal);
+    mkdirs(internal);
+    write_file(internal + "/.last_session", "2021-01-01_007\n" + date + "_010\n");
+    Recorder::StartInfo g;
+    CHECK(record(1, &g, &err) && g.session == date + "_011");
+    CHECK(read_file(internal + "/.last_session", text) && text.find("2021-01-01_007\n") != std::string::npos &&
+          text.find(date + "_011\n") != std::string::npos && text.find(date + "_010") == std::string::npos);
+
+    // 停止不等写盘：request_stop 立即返回，写完后 active() 变成 false 并发 record_stop
+    events.clear();
+    Recorder::StartInfo h;
+    CHECK(r.start(nlohmann::ordered_json::object(), &h, &err));
+    for (int i = 0; i < 5; i++) r.add(jpeg, nlohmann::ordered_json{{"t_ns", i}});
+    r.request_stop();
+    CHECK(!r.add(jpeg, nlohmann::ordered_json{{"t_ns", 9}}));  // 请求停止后不再收帧
+    for (int k = 0; k < 200 && r.active(); k++) usleep(5000);
+    CHECK(!r.active() && r.frames() == 5 && std::count(events.begin(), events.end(), "record_stop") == 1);
+    CHECK(read_file(h.path + "/meta.json", text) && nlohmann::json::parse(text)["frames"] == 5);
+    r.stop();
     remove_tree(base);
 }
 

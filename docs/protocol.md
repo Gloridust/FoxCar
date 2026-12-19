@@ -93,7 +93,7 @@
 - `blocked_gate`：`auto` 模式下因为模型判断前方受阻而禁止前进（见「仲裁与安全」）。
 - `tof_mm`：预留给测距模块，目前没有驱动，恒为 `null`。
 - `ack`：`mode` 和 `record` 消息的回复。
-- `event` 的 `level`：`info`、`warn`、`error`。`code` 有：`mode`、`estop`、`estop_clear`、`watchdog`、`takeover`、`takeover_end`、`stall`、`stall_cleared`、`battery_low`、`battery_cutoff`、`record_start`、`record_stop`、`record_stopped`（空间不足、U 盘被拔出等原因自动停止，error）、`record_storage`（插着 U 盘却用不上，这次存车上，warn）、`record_split`（U 盘上一段满了，接着录下一个会话，info；网页只记日志不弹提示）、`gamepad`、`gamepad_lost`、`supervisor_lost`、`blocked`、`blocked_clear`、`blocked_timeout`、`blocked_untrained`、`camera`、`model`。
+- `event` 的 `level`：`info`、`warn`、`error`。`code` 有：`mode`、`estop`、`estop_clear`、`watchdog`、`takeover`、`takeover_end`、`stall`、`stall_cleared`、`battery_low`、`battery_cutoff`、`record_start`、`record_stop`（停止后剩下的帧写完、落盘才发；在这之前遥测的 `recording` 仍是 true，这时再开始录制会被拒绝）、`record_stopped`（空间不足、U 盘被拔出等原因自动停止，error）、`record_storage`（插着 U 盘却用不上，这次存车上，warn）、`record_split`（U 盘上一段满了，接着录下一个会话，info；网页只记日志不弹提示）、`gamepad`、`gamepad_lost`、`supervisor_lost`、`blocked`、`blocked_clear`、`blocked_timeout`、`blocked_untrained`、`camera`、`model`。
 - `error`：消息不是合法 JSON，或 `type` 未知。
 
 ## 模式

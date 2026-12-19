@@ -336,10 +336,8 @@ bool App::start_recording(std::string* err) {
 }
 
 void App::stop_recording() {
-    if (!recorder_.active()) return;
-    std::string id = recorder_.session();
-    recorder_.stop();
-    emit_event("info", "record_stop", "录制结束 " + id + "，共 " + std::to_string(recorder_.frames()) + " 帧");
+    // 不等写盘：录制结束事件 record_stop 由写盘线程在落盘后发出
+    if (recorder_.active()) recorder_.request_stop();
 }
 
 // ------------------------------------------------------------------ 线程

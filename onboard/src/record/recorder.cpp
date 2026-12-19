@@ -173,7 +173,8 @@ std::string Recorder::next_session_id() const {
     for (const auto& r : roots())
         for (const auto& name : list_dir(r.root)) scan(name);
     std::string last;
-    if (read_file(dir_ + "/.last_session", last)) scan(trim(last));
+    if (read_file(dir_ + "/.last_session", last))
+        for (const auto& line : split(last, '\n')) scan(trim(line));
     char buf[32];
     snprintf(buf, sizeof(buf), "%s_%03d", date.c_str(), max_n + 1);
     return buf;
@@ -224,8 +225,7 @@ bool Recorder::open_session(const Target& t, const nlohmann::ordered_json& meta,
         if (err) *err = "无法创建 log.jsonl";
         return false;
     }
-    mkdirs(dir_);
-    write_file_atomic(dir_ + "/.last_session", id + "\n");
+    remember_session(id);
     {
         std::lock_guard<std::mutex> lock(mu_);
         session_ = id;
@@ -246,9 +246,27 @@ bool Recorder::open_session(const Target& t, const nlohmann::ordered_json& meta,
     return true;
 }
 
+void Recorder::remember_session(const std::string& id) const {
+    // .last_session 每个日期一行，记着这个日期用过的最大编号。只记一行的话，板子时间在联网对时的日期和
+    // 开机默认日期之间来回跳时，编号会从 1 重来
+    std::string text, out;
+    read_file(dir_ + "/.last_session", text);
+    std::vector<std::string> keep;
+    for (const auto& line : split(text, '\n')) {
+        std::string l = trim(line);
+        if (valid_id(l) && l.compare(0, 11, id, 0, 11) != 0) keep.push_back(l);
+    }
+    keep.push_back(id);
+    if (keep.size() > 64) keep.erase(keep.begin(), keep.end() - 64);
+    for (const auto& l : keep) out += l + "\n";
+    mkdirs(dir_);
+    write_file_atomic(dir_ + "/.last_session", out);
+}
+
 bool Recorder::start(nlohmann::ordered_json meta, StartInfo* info, std::string* err) {
     if (active_) {
-        if (err) *err = "已经在录制";
+        std::lock_guard<std::mutex> lock(mu_);
+        if (err) *err = stopping_ ? "上一段录制还在保存，稍等再开始" : "已经在录制";
         return false;
     }
     if (thread_.joinable()) thread_.join();
@@ -282,13 +300,17 @@ bool Recorder::start(nlohmann::ordered_json meta, StartInfo* info, std::string* 
     return true;
 }
 
-void Recorder::stop() {
+void Recorder::request_stop() {
     {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!active_ && !thread_.joinable()) return;
+        if (!active_) return;
         stopping_ = true;
     }
     cv_.notify_all();
+}
+
+void Recorder::stop() {
+    request_stop();
     if (thread_.joinable()) thread_.join();
 }
 
@@ -318,23 +340,33 @@ void Recorder::mark_event(const std::string& code) {
 void Recorder::writer_loop() {
     int64_t last_flush = mono_ns(), last_space_check = 0, last_sync = mono_ns();
     std::string reason;
-    // 分段：FAT32 的 U 盘上一个会话写到上限后，结束这个会话，接着录到下一个编号
+    // 结束一个会话：补写 meta.json 里的统计并落盘。写盘不持锁：U 盘慢的时候这里要几百毫秒，
+    // 持锁会卡住 add()（摄像头线程）、mark_event()（控制线程发事件时）和遥测
     auto finish_session = [this]() {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (log_) {
-            fflush(log_);
-            fsync(fileno(log_));
-            fclose(log_);
+        FILE* log = nullptr;
+        nlohmann::ordered_json meta;
+        std::string path, id;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            log = log_;
             log_ = nullptr;
+            meta_["frames"] = written_.load();
+            meta_["dropped"] = dropped_.load();
+            meta_["duration_s"] = std::round((mono_ns() - start_mono_) / 1e7) / 100;
+            meta_["ended_wall"] = wall_iso8601();
+            meta = meta_;
+            path = session_path_;
+            id = session_;
         }
-        meta_["frames"] = written_.load();
-        meta_["dropped"] = dropped_.load();
-        meta_["duration_s"] = std::round((mono_ns() - start_mono_) / 1e7) / 100;
-        meta_["ended_wall"] = wall_iso8601();
-        write_file_atomic(session_path_ + "/meta.json", meta_.dump(2) + "\n");
-        sync_dir(session_path_);
-        LOGI("录制结束：%s，%lld 帧，丢弃 %lld 帧", session_.c_str(), static_cast<long long>(written_.load()),
-             static_cast<long long>(dropped_.load()));
+        if (log) {
+            fflush(log);
+            fsync(fileno(log));
+            fclose(log);
+        }
+        write_file_atomic(path + "/meta.json", meta.dump(2) + "\n");
+        sync_dir(path);
+        LOGI("录制结束：%s，%lld 帧，丢弃 %lld 帧", id.c_str(), static_cast<long long>(meta["frames"].get<int64_t>()),
+             static_cast<long long>(meta["dropped"].get<int64_t>()));
     };
     for (;;) {
         Item item;
@@ -414,6 +446,9 @@ void Recorder::writer_loop() {
         }
     }
     // 收尾：补写 meta.json 里的统计
+    std::string last_id = session();
+    int64_t frames = written_.load();
+    bool usb = storage_ == "usb";
     if (!session_path_.empty()) finish_session();
     {
         std::lock_guard<std::mutex> lock(mu_);
@@ -422,7 +457,12 @@ void Recorder::writer_loop() {
         stopping_ = false;
     }
     // 回调放在锁外，回调里可以再调用 Recorder
-    if (!reason.empty() && on_event_) on_event_("error", "record_stopped", reason);
+    if (!on_event_) return;
+    if (!reason.empty())
+        on_event_("error", "record_stopped", reason);
+    else
+        on_event_("info", "record_stop",
+                  "录制结束 " + last_id + "，共 " + std::to_string(frames) + " 帧" + (usb ? "（U 盘）" : ""));
 }
 
 std::vector<Recorder::SessionInfo> Recorder::list() const {

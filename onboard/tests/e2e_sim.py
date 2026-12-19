@@ -233,8 +233,12 @@ def run_tests(car: FoxCar, port: int, portal: int, data_dir: Path) -> None:
     tl = wait_telemetry(obs, lambda t: t.get("recording") is True)
     check("遥测里的录制存储", tl is not None and tl.get("rec_storage") == "internal", json.dumps(tl and tl.get("rec_storage")))
     time.sleep(2.0)
+    t_stop = time.monotonic()
     obs.send({"type": "record", "on": False})
     obs.recv_type("ack", where=lambda m: m.get("of") == "record")
+    ack_s = time.monotonic() - t_stop
+    done = wait_telemetry(obs, lambda t: t.get("recording") is False)
+    check("停止录制不等写盘，写完后录制状态才结束", done is not None and ack_s < 0.5, f"ack {ack_s * 1000:.0f}ms")
     sessions = car.sessions()
     s = next((x for x in sessions if x["id"] == sid), None)
     check("会话列表", s is not None and not s["active"] and 30 <= s["frames"] <= 50, json.dumps(s))
@@ -419,6 +423,7 @@ def usb_scenario(log_lines: list[str]) -> None:
             time.sleep(1.0)
             obs.send({"type": "record", "on": False})
             obs.recv_type("ack", where=lambda m: m.get("of") == "record")
+            wait_telemetry(obs, lambda t: t.get("recording") is False)
             sid = ack.get("session")
             check("U 盘：录到 U 盘", ack.get("storage") == "usb" and tl is not None and tl.get("rec_storage") == "usb"
                   and ev is not None and "U 盘" in ev.get("msg", ""), json.dumps(ack))
@@ -459,6 +464,7 @@ def record_session(car: FoxCar, obs, seconds_fn) -> str:
     seconds_fn()
     obs.send({"type": "record", "on": False})
     obs.recv_type("ack", where=lambda m: m.get("of") == "record")
+    wait_telemetry(obs, lambda t: t.get("recording") is False)   # 停止后写盘线程收尾完才算结束
     return ack.get("session")
 
 

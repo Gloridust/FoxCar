@@ -117,10 +117,16 @@ def load_session(path: str | Path, check: bool = True) -> Session:
     if meta.get("schema") != 1:
         raise ValueError(f"{path}: unsupported schema {meta.get('schema')}")
     rows = []
-    with open(path / "log.jsonl") as f:
-        for line in f:
-            if line.strip():
-                rows.append(json.loads(line))
+    with open(path / "log.jsonl", errors="replace") as f:
+        lines = [line for line in f if line.strip()]
+    for k, line in enumerate(lines):
+        try:
+            rows.append(json.loads(line))
+        except json.JSONDecodeError:
+            if k != len(lines) - 1:
+                raise ValueError(f"{path}: log.jsonl line {k} is not valid JSON") from None
+            # 录制中途断电或拔 U 盘，最后一行可能只写了一半
+            print(f"warning: {path}: last log line is truncated, skipped")
     if check:
         # 键的顺序不作要求（C++ 端的 JSON 库可能按字母序输出），值可以是 null；缺键才算格式错误
         need = set(LOG_KEYS)
@@ -133,6 +139,21 @@ def load_session(path: str | Path, check: bool = True) -> Session:
                 print(f"warning: {path}: frame numbering not consecutive from line {k}; using the 'frame' field")
                 warned = True
     return Session(path, meta, rows)
+
+
+TAIL_CHECK = 1200   # 每个会话最后这么多帧逐个核对 JPEG 是否完整（断电、拔 U 盘只会坏在末尾，60 秒内）
+
+
+def _jpeg_ok(p: Path) -> bool:
+    """开头是 SOI、最后 16 字节里有 EOI（硬件编码器可能在 EOI 后补几个字节）。"""
+    try:
+        with open(p, "rb") as f:
+            if f.read(2) != b"\xff\xd8":
+                return False
+            f.seek(-16, 2)
+            return b"\xff\xd9" in f.read()
+    except OSError:
+        return False
 
 
 def _f(x, default=0.0) -> float:
@@ -205,7 +226,7 @@ def build_index(session_dirs, label_shift: int = 0, drop_idle: bool = True, bloc
     idx = Index(steer=[], throttle=[], blocked=[], aux=[], v=[], session=[], steer_ok=[], throttle_ok=[], weight=[])
     stats = dict(total=0, idle=0, no_label=0, steer_masked=0, throttle_masked=0, takeover=0, takeover_steer_only=0,
                  shift=0,
-                 missing_jpg=0)
+                 missing_jpg=0, bad_jpg=0)
     vmaxes = set()
     for si, d in enumerate(session_dirs):
         s = load_session(d)
@@ -235,8 +256,15 @@ def build_index(session_dirs, label_shift: int = 0, drop_idle: bool = True, bloc
                 stats["no_label"] += 1
                 continue
             jpg = s.path / r["frame"]
-            if not jpg.exists():
-                stats["missing_jpg"] += 1
+            try:
+                size = jpg.stat().st_size
+            except OSError:
+                size = 0
+            if size == 0:
+                stats["missing_jpg"] += 1      # 没有或是空文件（断电时还没写进去）
+                continue
+            if i >= n - TAIL_CHECK and not _jpeg_ok(jpg):
+                stats["bad_jpg"] += 1          # 只写了一部分
                 continue
             p = rows[j - 1] if j - 1 >= 0 else None
             # 速度：有编码器用本帧实测值（板端喂的也是推理时刻的实测值）；没有时用上一行的指令速度（见文档字符串）
