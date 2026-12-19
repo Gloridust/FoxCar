@@ -4,7 +4,10 @@
     cd onboard && make host && python3 tests/e2e_sim.py
 
 覆盖：握手与遥测、网页驾驶、看门狗、急停、在线参数、自动驾驶、人工接管、
-录制与下载（检查数据格式）、技能（agent 模式）、堵转、MJPEG、强制门户。
+录制与下载（检查数据格式）、技能（agent 模式）、堵转、受阻禁止前进与超时、MJPEG、强制门户。
+
+装了 numpy 和 Pillow 时（例如用 .work/ml/venv/bin/python 运行）还会检查训练接缝：录三段会话
+（手动、auto 接管再松手、auto_steer 人控油门），用 train/foxdata.py 读回来，核对每一帧该有哪些标签。
 """
 
 from __future__ import annotations
@@ -251,6 +254,9 @@ def run_tests(car: FoxCar, port: int, portal: int, data_dir: Path) -> None:
     jpg = (path / rows[0]["frame"]).read_bytes()
     check("图像是 JPEG", jpg[:2] == b"\xff\xd8" and jpg[-2:] == b"\xff\xd9", f"{len(jpg)} 字节")
 
+    # 6b. 训练接缝：C++ 录的会话能被训练加载器读出正确的标签
+    seam_sessions(car, obs, d, data_dir)
+
     # 7. 技能
     obs.send({"type": "mode", "mode": "manual"})
     obs.recv_type("ack", where=lambda m: m.get("of") == "mode")
@@ -296,6 +302,23 @@ def run_tests(car: FoxCar, port: int, portal: int, data_dir: Path) -> None:
     d.throttle = 0.0
     ev = wait_event(obs, "stall_cleared", timeout=3)
     check("指令回零后解除堵转", ev is not None)
+
+    # 8b. auto 受阻禁止前进与超时。车正顶着墙，仿真驾驶员报受阻 0.95。把解除阈值临时设成 0.01
+    # （低于它在通畅时报的 0.02），停住后就不会解除，1 秒后必然超时退出 auto
+    d.sending = False
+    time.sleep(0.4)
+    car.config(auto_blocked_stop=0.8, auto_blocked_release=0.01, auto_blocked_timeout_s=1.0)
+    obs.send({"type": "mode", "mode": "auto"})
+    ack = obs.recv_type("ack", where=lambda m: m.get("of") == "mode")
+    ev = wait_event(obs, "blocked", timeout=3)
+    msg = wait_telemetry(obs, lambda m: m.get("blocked_gate") is True, timeout=2)
+    check("auto 受阻：禁止前进", ack.get("ok") is True and ev is not None and msg is not None and msg["cmd_v"] <= 1e-3,
+          f"event={ev and ev.get('msg')} cmd_v={msg and msg['cmd_v']}")
+    ev = wait_event(obs, "blocked_timeout", timeout=4)
+    st = car.status()
+    check("auto 受阻超时：退出自动模式", ev is not None and st["mode"] == "manual",
+          f"event={ev and ev.get('msg')} mode={st['mode']}")
+    car.config(auto_blocked_stop=0, auto_blocked_release=0.5, auto_blocked_timeout_s=5)
 
     # 9. HTTP 指令通道
     rep = car.cmd({"type": "ping", "t": 7})
@@ -347,6 +370,106 @@ def run_tests(car: FoxCar, port: int, portal: int, data_dir: Path) -> None:
     st = car.status()
     check("网页和手柄全断开 1.5 秒后退出自动模式", st["mode"] == "manual" and abs(st["cmd_v"]) < 0.05,
           f"mode={st['mode']} cmd_v={st['cmd_v']}")
+
+
+def record_session(car: FoxCar, obs, seconds_fn) -> str:
+    obs.send({"type": "record", "on": True})
+    ack = obs.recv_type("ack", where=lambda m: m.get("of") == "record")
+    seconds_fn()
+    obs.send({"type": "record", "on": False})
+    obs.recv_type("ack", where=lambda m: m.get("of") == "record")
+    return ack.get("session")
+
+
+def set_mode(obs, mode: str) -> bool:
+    obs.send({"type": "mode", "mode": mode})
+    return obs.recv_type("ack", where=lambda m: m.get("of") == "mode").get("ok") is True
+
+
+def seam_sessions(car: FoxCar, obs, d: Driver, data_dir: Path) -> None:
+    try:
+        import numpy  # noqa: F401
+        import PIL  # noqa: F401
+    except ImportError:
+        print("跳过  训练接缝（没有 numpy/Pillow；用 .work/ml/venv/bin/python 运行可以检查）", flush=True)
+        return
+    sys.path.insert(0, str(ROOT))
+    from train.foxdata import build_index, load_session
+
+    # 手动：网页一直在开
+    set_mode(obs, "manual")
+    d.sending, d.steer, d.throttle = True, 0.3, 0.5
+    time.sleep(0.5)
+    s_manual = record_session(car, obs, lambda: time.sleep(1.5))
+    # auto：模型开 → 人打方向接管 → 松手（保持接管约 1 秒）→ 交还
+    d.steer, d.throttle = 0.0, 0.0
+    time.sleep(0.6)
+    set_mode(obs, "auto")
+    time.sleep(0.5)
+
+    def takeover_script():
+        time.sleep(0.8)                    # 模型在开
+        d.steer, d.throttle = 0.9, 0.0     # 只打方向接管（auto 下接管是人完全控制，车会减速）
+        time.sleep(0.7)
+        d.steer, d.throttle = 0.6, 0.5     # 方向加油门
+        time.sleep(0.7)
+        d.steer, d.throttle = 0.0, 0.0     # 松手：板端保持接管约 1 秒再交还
+        time.sleep(1.8)
+    s_auto = record_session(car, obs, takeover_script)
+    # auto_steer：模型转向，人一直给油门
+    set_mode(obs, "auto_steer")
+    d.throttle = 0.5
+    time.sleep(0.5)
+    s_steer = record_session(car, obs, lambda: time.sleep(1.5))
+    d.throttle = 0.0
+    set_mode(obs, "manual")
+    time.sleep(0.6)
+
+    dz = car.config()["deadzone"]
+    for name, sid in [("手动", s_manual), ("auto 接管", s_auto), ("auto_steer", s_steer)]:
+        path = car.download_session(sid, data_dir / "seam")
+        rows = load_session(path).rows
+        # 按 docs/data-format.md 的标签规则从原始行逐帧推算，和加载器的结果对照
+        exp = []
+        for r in rows:
+            human = r["src"] in ("web", "gamepad")
+            tk = bool(r["takeover"]) and human
+            st, th = abs(r["steer"] or 0), abs(r["throttle"] or 0)
+            if r["mode"] == "manual":
+                s_ok = t_ok = human
+                w = 1.0
+            elif r["mode"] == "auto":
+                s_ok = t_ok = tk and (st > dz or th > dz)  # 接管，且不是松手尾巴
+                w = 2.0 if s_ok else 1.0
+            elif r["mode"] == "auto_steer":
+                s_ok, w = tk and st > dz, 2.0 if tk and st > dz else 1.0
+                t_ok = True                                # 油门一直是人给的
+            else:
+                s_ok = t_ok = False
+                w = 1.0
+            if t_ok and th < 0.02:                         # 油门为零
+                if s_ok and r["takeover"]:
+                    t_ok = False                           # 接管时只打方向：只用转向
+                else:
+                    s_ok = t_ok = False                    # 静止帧丢掉
+            if s_ok or t_ok:
+                exp.append((s_ok, t_ok, w))
+        idx = build_index([path])
+        got = list(zip(idx.steer_ok.tolist(), idx.throttle_ok.tolist(), idx.weight.tolist()))
+        ns = sum(e[0] for e in exp)
+        nt = sum(e[1] for e in exp)
+        nw = sum(e[2] > 1 for e in exp)
+        tk = sum(1 for r in rows if r["takeover"])
+        check(f"训练接缝：{name}", got == exp and len(exp) > 0,
+              f"{len(rows)} 帧，转向标签 {ns}，油门标签 {nt}，加权 {nw}，接管帧 {tk}；加载器 {len(got)} 条")
+        if name == "auto 接管":
+            steer_only = sum(1 for e in exp if e[0] and not e[1])
+            both = sum(1 for e in exp if e[0] and e[1])
+            hold = sum(1 for r in rows if r["takeover"] and abs(r["steer"] or 0) <= dz and abs(r["throttle"] or 0) <= dz)
+            check("训练接缝：接管三段都覆盖到", steer_only >= 5 and both >= 5 and hold >= 5,
+                  f"只打方向 {steer_only} 帧（只用转向），方向加油门 {both} 帧，松手尾巴 {hold} 帧（不用）")
+        if name == "auto_steer":
+            check("训练接缝：auto_steer 只有油门标签", ns == 0 and nt >= 10, f"转向 {ns}，油门 {nt}")
 
 
 if __name__ == "__main__":

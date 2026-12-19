@@ -17,6 +17,7 @@
     - manual 且 src 是 gamepad / web：steer、throttle 都用；
     - auto / auto_steer 下人工接管（takeover=true 且 src 是 gamepad / web）：都用，这是 DAgger 纠偏，采样加权；
       但人松手后板端还保持接管约 1 s，这段摇杆在死区内的帧不是示范，不用（见 label_policy）；
+      接管时只打方向、没给油门的帧（auto 下接管是人完全控制，车会减速）：转向是纠偏示范，油门不是，只用转向；
     - auto_steer 未接管：转向来自模型、油门来自人 → 只用 throttle；
     - auto 未接管：steer/throttle 就是模型自己的输出，不当标签（只在有受阻标签时留给 blocked 头）；
     - agent：指令来自技能执行器，不用；
@@ -197,7 +198,8 @@ def build_index(session_dirs, label_shift: int = 0, drop_idle: bool = True, bloc
     留着会教模型在空旷路面上无故输出零油门）。起步帧（油门 > 0）保留。
     """
     idx = Index(steer=[], throttle=[], blocked=[], aux=[], v=[], session=[], steer_ok=[], throttle_ok=[], weight=[])
-    stats = dict(total=0, idle=0, no_label=0, steer_masked=0, throttle_masked=0, takeover=0, shift=0,
+    stats = dict(total=0, idle=0, no_label=0, steer_masked=0, throttle_masked=0, takeover=0, takeover_steer_only=0,
+                 shift=0,
                  missing_jpg=0)
     vmaxes = set()
     for si, d in enumerate(session_dirs):
@@ -234,8 +236,13 @@ def build_index(session_dirs, label_shift: int = 0, drop_idle: bool = True, bloc
             v = _f(r["v"])
             st, th = _f(lab["steer"]), _f(lab["throttle"])
             if t_ok and drop_idle and abs(th) < 0.02 and b != 1:
-                stats["idle"] += 1
-                continue
+                if s_ok and lab.get("takeover"):
+                    # 接管时只打方向、没给油门：转向是纠偏示范；油门为 0 只是人没按（车在减速），不当标签
+                    t_ok = False
+                    stats["takeover_steer_only"] += 1
+                else:
+                    stats["idle"] += 1
+                    continue
             stats["steer_masked"] += not s_ok
             stats["throttle_masked"] += not t_ok
             stats["takeover"] += wgt != 1.0

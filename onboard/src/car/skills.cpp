@@ -202,7 +202,8 @@ SkillRunner::Cmd SkillRunner::step(const Ctx& c) {
             double lim = std::min(1.0, a.max_speed / c.v_max);
             cmd.active = true;
             cmd.steer = c.nn.steer;
-            cmd.throttle = static_cast<float>(clamp(static_cast<double>(c.nn.throttle), -lim, lim));
+            float thr = nn_throttle_deadband(c.nn.throttle, c.nn_deadband);
+            cmd.throttle = static_cast<float>(clamp(static_cast<double>(thr), -lim, lim));
             a.progress = elapsed / a.seconds;
             return cmd;
         }

@@ -71,7 +71,7 @@
  "steer":0.12,"throttle":0.35,"takeover":false,"cmd_v":0.21,"cmd_w":0.30,
  "v":0.21,"w":0.30,"v_l":0.18,"v_r":0.24,"enc_l":1520,"enc_r":1544,"pwm_l":0.31,"pwm_r":0.36,
  "odom":"encoder","pose":{"x":1.20,"y":0.35,"theta":0.52},
- "battery_v":11.8,"battery_low":false,"tof_mm":null,"stall":false,
+ "battery_v":11.8,"battery_low":false,"tof_mm":null,"stall":false,"blocked_gate":false,
  "recording":true,"rec_session":"2026-12-20_001","rec_frames":512,"rec_dropped":0,
  "cam_fps":20.0,"stream_age_ms":40,"nn_fps":19.8,"nn_ms":0.9,
  "nn":{"steer":0.10,"throttle":0.30,"blocked":0.02},
@@ -89,8 +89,10 @@
 
 - `telemetry` 10Hz。字段为 `null` 表示该传感器不存在或暂无数据，例如没接编码器时 `v`、`w` 为 `null`，`odom` 为 `"estimated"`（按指令估算的里程）。
 - `src`：当前生效的指令来源，`gamepad`、`web`、`nn`、`agent`、`none` 之一。
+- `blocked_gate`：`auto` 模式下因为模型判断前方受阻而禁止前进（见「仲裁与安全」）。
+- `tof_mm`：预留给测距模块，目前没有驱动，恒为 `null`。
 - `ack`：`mode` 和 `record` 消息的回复。
-- `event` 的 `level`：`info`、`warn`、`error`。`code` 有：`mode`、`estop`、`estop_clear`、`watchdog`、`takeover`、`takeover_end`、`stall`、`stall_cleared`、`battery_low`、`battery_cutoff`、`record_start`、`record_stop`、`record_stopped`（空间不足等原因自动停止）、`gamepad`、`gamepad_lost`、`supervisor_lost`、`camera`、`model`。
+- `event` 的 `level`：`info`、`warn`、`error`。`code` 有：`mode`、`estop`、`estop_clear`、`watchdog`、`takeover`、`takeover_end`、`stall`、`stall_cleared`、`battery_low`、`battery_cutoff`、`record_start`、`record_stop`、`record_stopped`（空间不足等原因自动停止）、`gamepad`、`gamepad_lost`、`supervisor_lost`、`blocked`、`blocked_clear`、`blocked_timeout`、`camera`、`model`。
 - `error`：消息不是合法 JSON，或 `type` 未知。
 
 ## 模式
@@ -112,7 +114,10 @@
 2. **看门狗**：当前生效的来源超过 `watchdog_ms`（300ms）没有新指令（模型推理超时同理）→ 输出零，并发 `watchdog` 事件。
 3. **人工接管**：在 `auto`、`auto_steer`、`agent` 模式下，人的输入超过死区（任一轴绝对值 > 0.15；`auto_steer` 下只看转向）立即接管，录制数据标记 `takeover=true`；人松手 1 秒后交还。接管片段用于纠偏训练。
 4. **人工来源之间**：手柄优先于网页。多个网页同时打开时，正在操作（输入不为零）的页面有控制权，其他页面持续发来的零值不会打断它；控制者松手 0.5 秒后其他页面才能接手。
-5. **安全限制**：前方测距小于停车距离时，油门上限为 0（只能后退或原地转）；检测到堵转（占空比够大但轮速接近零超过 `stall_time_s`）→ 停车并发 `stall` 事件，指令回零后解除；电池电压低于 `battery_low_v` 时限速一半，低于 `battery_cutoff_v` 持续 3 秒停车。
+5. **安全限制**：检测到堵转（占空比够大但轮速接近零超过 `stall_time_s`）→ 停车并发 `stall` 事件，指令回零后解除；电池电压低于 `battery_low_v` 时限速一半，低于 `battery_cutoff_v` 持续 3 秒停车。（规划中：接测距模块后，前方距离小于停车距离时油门上限为 0。还没实现。）
+   `auto` 模式下对模型输出的两条处理（只改指令，录制的 `nn_*` 仍是模型原始输出）：
+   - **油门死区**：模型油门绝对值小于 `nn_throttle_deadband`（0.1）时当作 0。模型想停车时油门输出常在 0.04~0.09，经过电机死区补偿会变成缓慢前蹭。`agent` 模式的 `follow_model` 技能同样处理。
+   - **受阻禁止前进**（默认关闭）：`auto_blocked_stop` 设成大于 0（例如 0.8）后，模型的受阻概率超过它就禁止前进（只能转向、后退），降到 `auto_blocked_release`（0.5）以下才解除，进入和解除时分别发 `blocked`、`blocked_clear` 事件。人工接管期间重新计时。持续禁止前进超过 `auto_blocked_timeout_s`（5 秒）就切回 `manual` 并发 `blocked_timeout` 事件：误报时不会一直停着，真有障碍时也不会在人走近后突然起步。技能自己检查受阻（阈值固定 0.8），不受这几个参数影响。
 6. **限幅与斜坡**：速度不超过 `v_max`、`w_max`，加速度不超过 `accel_max`，减速允许两倍。
 
 另外两条兜底：

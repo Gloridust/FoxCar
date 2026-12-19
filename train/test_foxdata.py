@@ -91,12 +91,17 @@ def test_nulls_and_idle_filter():
     rows.append(_row(2, throttle=0.3, v=0.0))                  # 起步 → 留
     rows.append(_row(3, steer=None, throttle=0.3))             # steer 缺失 → 只用 throttle
     rows.append(_row(4, enc_l=None, battery_v=None, event=None, v=None, w=None, throttle=0.3))
+    # 接管时只打方向、没给油门 → 只用转向；手动时只打方向、没给油门 → 仍算静止帧丢掉
+    rows.append(_row(5, mode="auto", src="gamepad", takeover=True, steer=0.6, throttle=0.0))
+    rows.append(_row(6, mode="manual", src="gamepad", steer=0.6, throttle=0.0))
     with tempfile.TemporaryDirectory() as t:
         idx = build_index([_session(Path(t), rows)])
-        assert len(idx) == 4, idx.stats
-        assert idx.stats["idle"] == 1
-        assert list(idx.steer_ok) == [True, True, False, True]
-        assert idx.aux.shape == (4, 4) and np.isfinite(idx.aux).all()
+        assert len(idx) == 5, idx.stats
+        assert idx.stats["idle"] == 2 and idx.stats["takeover_steer_only"] == 1
+        assert list(idx.steer_ok) == [True, True, False, True, True]
+        assert list(idx.throttle_ok) == [True, True, True, True, False]
+        assert idx.weight[-1] == 2.0
+        assert idx.aux.shape == (5, 4) and np.isfinite(idx.aux).all()
         assert load_frame(idx.frames[0]).shape == (96, 160, 3)
 
 

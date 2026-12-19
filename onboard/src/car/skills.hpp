@@ -27,6 +27,7 @@ public:
         Odometry odom;
         NnOutput nn;  // 无效表示没有模型输出
         double v_max = 0.5, w_max = 3.0;
+        double nn_deadband = 0.1;  // 模型油门死区（nn_throttle_deadband）
         Mode mode = Mode::Manual;
         bool estop = false, stall = false, takeover = false;
     };

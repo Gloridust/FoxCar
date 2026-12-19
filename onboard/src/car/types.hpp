@@ -34,6 +34,12 @@ struct NnOutput {
     int64_t t_ns = 0;                            // 对应图像的时间戳
 };
 
+// 模型想停车时油门输出不会精确为 0（回归到均值、量化误差，常见 0.04~0.09），经过电机死区补偿会变成
+// 缓慢前蹭。绝对值小于 deadband 的当作 0。auto 模式和 follow_model 技能共用。
+inline float nn_throttle_deadband(float throttle, double deadband) {
+    return std::fabs(throttle) < deadband ? 0.0f : throttle;
+}
+
 constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
 
 inline double wrap_angle(double a) {

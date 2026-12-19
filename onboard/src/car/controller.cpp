@@ -1,5 +1,6 @@
 #include "car/controller.hpp"
 
+#include <algorithm>
 #include <cmath>
 
 #include "common/config.hpp"
@@ -48,6 +49,10 @@ ControlParams ControlParams::from_config(const Config& c) {
     p.watchdog_s = c.get_double("watchdog_ms") / 1000.0;
     p.deadzone = c.get_double("deadzone");
     p.takeover_release_s = c.get_double("takeover_release_s");
+    p.nn_deadband = clamp(c.get_double("nn_throttle_deadband"), 0.0, 0.5);
+    p.blocked_stop = clamp(c.get_double("auto_blocked_stop"), 0.0, 1.0);
+    p.blocked_release = clamp(c.get_double("auto_blocked_release"), 0.0, 1.0);
+    p.blocked_timeout_s = std::max(0.0, c.get_double("auto_blocked_timeout_s"));
     p.speed_kp = c.get_double("speed_kp");
     p.speed_ki = c.get_double("speed_ki");
     p.closed_loop = c.get_bool("closed_loop");
@@ -91,6 +96,7 @@ void Controller::set_mode(Mode m) {
     if (m == mode_) return;
     mode_ = m;
     takeover_ = false;
+    gate_ = false;
     if (m != Mode::Agent) agent_active_ = false;
 }
 
@@ -266,7 +272,19 @@ Controller::Output Controller::update(int64_t now, bool enc_ok, int64_t enc_l, i
             src = Source::NN;
             if (nn_fresh) {
                 steer = nn_.steer;
-                thr = nn_.throttle;
+                thr = nn_throttle_deadband(nn_.throttle, p_.nn_deadband);
+                // 受阻禁止前进（默认关闭）：概率超过 blocked_stop 进入，降到 blocked_release 以下解除
+                if (p_.blocked_stop <= 0) {
+                    gate_ = false;
+                } else if (!gate_ && nn_.blocked > p_.blocked_stop) {
+                    gate_ = true;
+                    gate_since_ = now;
+                    emit("warn", "blocked", "模型判断前方受阻，暂停前进");
+                } else if (gate_ && nn_.blocked < p_.blocked_release) {
+                    gate_ = false;
+                    emit("info", "blocked_clear", "前方通畅，继续前进");
+                }
+                if (gate_) thr = std::min(thr, 0.0f);
             } else {
                 stale = true;
             }
@@ -299,6 +317,7 @@ Controller::Output Controller::update(int64_t now, bool enc_ok, int64_t enc_l, i
             emit("info", "takeover_end", "交还自动驾驶");
         }
         if (takeover_) {
+            gate_since_ = now;  // 人在开，受阻计时重新开始
             src = human.fresh ? human.src : Source::Web;
             steer = human.fresh ? human.cmd.steer : 0.0f;
             thr = human.fresh ? human.cmd.throttle : 0.0f;
@@ -423,6 +442,8 @@ Controller::Output Controller::update(int64_t now, bool enc_ok, int64_t enc_l, i
     s.stall = stall_;
     s.watchdog = watchdog_;
     s.gamepad_connected = gamepad_connected_;
+    s.blocked_gate = gate_;
+    s.blocked_gate_s = gate_ ? (now - gate_since_) / 1e9 : 0;
     return out;
 }
 

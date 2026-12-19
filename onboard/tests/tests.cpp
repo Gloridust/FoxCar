@@ -248,6 +248,92 @@ static void test_controller() {
         CHECK(r.ctrl.state().watchdog);
     }
     {
+        // auto：模型想停车时油门输出不会精确为 0（受阻概率接近 1 时常见 0.04–0.09）。
+        // 不处理的话，电机死区补偿会把它放大成缓慢前蹭
+        Rig r;
+        r.ctrl.set_mode(Mode::Auto);
+        NnOutput nn;
+        nn.valid = true;
+        nn.steer = 0.0f;
+        nn.throttle = 0.06f;
+        nn.blocked = 1.0f;
+        Controller::Output o;
+        for (int i = 0; i < 50; i++) {
+            r.ctrl.nn_input(nn, r.t);
+            o = r.step();
+        }
+        CHECK(o.pwm_l == 0 && o.pwm_r == 0);
+        CHECK(r.ctrl.state().throttle == 0 && r.ctrl.state().cmd_v == 0);
+        CHECK(r.ctrl.state().nn.throttle == 0.06f);  // 记录的模型原始输出不变
+        // 正常的油门不受影响
+        nn.throttle = 0.5f;
+        for (int i = 0; i < 20; i++) {
+            r.ctrl.nn_input(nn, r.t);
+            o = r.step();
+        }
+        CHECK(o.pwm_l > 0 && r.ctrl.state().throttle == 0.5f);
+        CHECK(!r.ctrl.state().blocked_gate);  // 受阻停车默认关闭
+    }
+    {
+        // 人的小油门是有意的，不受模型油门死区影响
+        Rig r;
+        RawAxes raw;
+        Controller::Output o;
+        for (int i = 0; i < 20; i++) {
+            r.ctrl.human_input(Source::Web, 0, 0.06f, raw, r.t);
+            o = r.step();
+        }
+        CHECK(o.pwm_l > 0 && r.ctrl.state().throttle == 0.06f);
+    }
+    {
+        // auto 受阻禁止前进：迟滞、只拦前进、接管时重新计时
+        Rig r;
+        r.cfg.set("auto_blocked_stop", "0.8");
+        r.cfg.set("auto_blocked_release", "0.5");
+        r.ctrl.reload_params();
+        r.ctrl.set_mode(Mode::Auto);
+        NnOutput nn;
+        nn.valid = true;
+        nn.steer = 0.2f;
+        nn.throttle = 0.5f;
+        nn.blocked = 0.9f;
+        Controller::Output o;
+        for (int i = 0; i < 60; i++) {
+            r.ctrl.nn_input(nn, r.t);
+            o = r.step();
+        }
+        ControlState s = r.ctrl.state();
+        CHECK(s.blocked_gate && s.throttle == 0 && s.cmd_v == 0 && s.steer == 0.2f);
+        CHECK(r.has_event("blocked"));
+        CHECK_NEAR(s.blocked_gate_s, 1.18, 0.03);  // 第一拍进入，之后 59 拍
+        nn.blocked = 0.6f;  // 迟滞：在 0.5~0.8 之间保持
+        r.ctrl.nn_input(nn, r.t);
+        r.step();
+        CHECK(r.ctrl.state().blocked_gate);
+        nn.throttle = -0.4f;  // 允许后退
+        r.ctrl.nn_input(nn, r.t);
+        r.step();
+        CHECK(r.ctrl.state().throttle == -0.4f);
+        // 接管：人在开，计时重新开始
+        RawAxes raw;
+        r.ctrl.human_input(Source::Web, 0.5f, 0, raw, r.t);
+        r.ctrl.nn_input(nn, r.t);
+        r.step();
+        CHECK(r.ctrl.state().takeover && r.ctrl.state().blocked_gate_s < 0.03);
+        nn.blocked = 0.4f;
+        nn.throttle = 0.5f;
+        r.ctrl.nn_input(nn, r.t);
+        r.step();
+        CHECK(!r.ctrl.state().blocked_gate && r.has_event("blocked_clear"));
+        // 切换模式时复位
+        nn.blocked = 0.9f;
+        r.ctrl.nn_input(nn, r.t);
+        r.step();
+        r.ctrl.set_mode(Mode::Manual);
+        r.step();
+        CHECK(!r.ctrl.state().blocked_gate);
+    }
+    {
         // 电池：持续低于截止电压 3 秒后断电
         Rig r;
         RawAxes raw;
@@ -292,6 +378,22 @@ static void test_skills() {
     c.estop = true;
     sk.step(c);
     CHECK(results.size() == 2 && results[1].state == "aborted" && results[1].detail["reason"] == "estop");
+    // follow_model：模型油门死区与 auto 模式一致
+    c.estop = false;
+    c.nn.valid = true;
+    c.nn.steer = 0.1f;
+    c.nn.throttle = 0.06f;
+    c.nn.blocked = 0.0f;
+    c.nn_deadband = 0.1;
+    CHECK(sk.start("c", "follow_model", {{"seconds", 1}, {"max_speed", 0.3}}, &err));
+    c.now += 20000000LL;
+    SkillRunner::Cmd fc = sk.step(c);
+    CHECK(fc.active && fc.throttle == 0 && fc.steer == 0.1f);
+    c.nn.throttle = 0.9f;  // 正常油门按 max_speed 限幅：0.3 / 0.5 = 0.6
+    c.now += 20000000LL;
+    fc = sk.step(c);
+    CHECK(fc.active && std::fabs(fc.throttle - 0.6f) < 1e-6f);
+    sk.cancel("c", "test");
 }
 
 namespace {

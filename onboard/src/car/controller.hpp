@@ -18,6 +18,8 @@ struct ControlParams {
     double v_max = 0.5, w_max = 3.0, accel_max = 1.5, alpha_max = 12.0;
     double pwm_max = 0.8, pwm_deadband = 0.08;
     double watchdog_s = 0.3, deadzone = 0.15, takeover_release_s = 1.0;
+    double nn_deadband = 0.1;                                            // 模型油门死区
+    double blocked_stop = 0, blocked_release = 0.5, blocked_timeout_s = 5;  // auto 下的受阻禁止前进
     double speed_kp = 0.6, speed_ki = 2.0;
     bool closed_loop = true;
     double stall_pwm = 0.35, stall_speed = 0.03, stall_time_s = 0.6;
@@ -53,6 +55,8 @@ struct ControlState {
     bool stall = false;
     bool watchdog = false;
     bool gamepad_connected = false;
+    bool blocked_gate = false;    // auto 下因模型判断受阻而禁止前进
+    double blocked_gate_s = 0;    // 已经持续多久（人工接管期间重新计时）
 };
 
 class Controller {
@@ -113,6 +117,8 @@ private:
 
     bool takeover_ = false;
     int64_t takeover_last_active_ = 0;
+    bool gate_ = false;
+    int64_t gate_since_ = 0;
     bool watchdog_ = false;
     bool was_moving_ = false;
 

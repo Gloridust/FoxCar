@@ -398,6 +398,7 @@ void App::control_loop() {
             c.nn = s.nn;
             c.v_max = p.v_max;
             c.w_max = p.w_max;
+            c.nn_deadband = p.nn_deadband;
             c.mode = s.mode;
             c.estop = s.estop;
             c.stall = s.stall;
@@ -407,6 +408,18 @@ void App::control_loop() {
         }
         Controller::Output out = ctrl_.update(now, enc, el, er, batt_ok, batt_v);
         hal_->set_motors(out.pwm_l, out.pwm_r, out.enable);
+        // auto 下因受阻禁止前进太久：退出自动模式。误报时不会一直停着，真有障碍时也不会在人走近后突然起步
+        {
+            ControlState s = ctrl_.state();
+            double limit = ctrl_.params().blocked_timeout_s;
+            if (s.mode == Mode::Auto && s.blocked_gate && limit > 0 && s.blocked_gate_s > limit) {
+                std::string e;
+                set_mode(Mode::Manual, &e);
+                char msg[96];
+                snprintf(msg, sizeof msg, "前方受阻超过 %.0f 秒，已退出自动模式并停车", limit);
+                emit_event("warn", "blocked_timeout", msg);
+            }
+        }
     }
     hal_->set_motors(0, 0, false);
 }
@@ -540,6 +553,7 @@ ojson App::telemetry_json() {
     t["tof_mm"] = nullptr;
     t["stall"] = s.stall;
     t["watchdog"] = s.watchdog;
+    t["blocked_gate"] = s.blocked_gate;
     t["cam_fps"] = camera_ ? num(camera_->frame_fps(), 1) : json(nullptr);
     {
         std::lock_guard<std::mutex> lock(frame_mu_);
