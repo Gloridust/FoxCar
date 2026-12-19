@@ -169,7 +169,15 @@ def main() -> None:
 
     var_s = max(float(tr_idx.steer[tr_idx.steer_ok].var()) if tr_idx.steer_ok.any() else 1.0, 1e-3)
     var_t = max(float(tr_idx.throttle[tr_idx.throttle_ok].var()) if tr_idx.throttle_ok.any() else 1.0, 1e-3)
-    w = (args.w_steer, args.w_throttle, args.w_blocked)
+    # 受阻头要同时见过「受阻」和「不受阻」才算训练过。真车录制没有测距（tof_mm 为 null）时只有堵转前的几帧
+    # 是「受阻」，没有「不受阻」，硬训会把它推成永远受阻。缺一类就不训练它，说明文件写 blocked_trained=false，
+    # 板端的技能和受阻禁止前进就不用它。
+    n_pos, n_neg = int((tr_idx.blocked == 1).sum()), int((tr_idx.blocked == 0).sum())
+    blocked_trained = n_pos > 0 and n_neg > 0
+    if not blocked_trained:
+        print(f"warning: 受阻标签只有一类（受阻 {n_pos} 帧、不受阻 {n_neg} 帧），不训练受阻头；"
+              f"说明文件会写 blocked_trained=false。要训练它，录制时需要测距（tof_mm）", flush=True)
+    w = (args.w_steer, args.w_throttle, args.w_blocked if blocked_trained else 0.0)
     weights = tr_idx.weight.astype(np.float64)
     launch = (np.abs(tr_idx.v) < 0.05) & (tr_idx.throttle > 0.05) & tr_idx.throttle_ok
     weights[launch] *= args.start_weight
@@ -191,10 +199,12 @@ def main() -> None:
 
     config = dict(size=args.size, head=args.head, aux_enabled=args.aux, params=count_params(model),
                   macs=count_macs(model), args=vars(args), aug=dataclasses.asdict(aug), device=str(dev),
-                  var_steer=var_s, var_throttle=var_t)
+                  var_steer=var_s, var_throttle=var_t,
+                  blocked_labels=dict(positive=n_pos, negative=n_neg), blocked_trained=blocked_trained)
     (out / "config.json").write_text(json.dumps(config, ensure_ascii=False, indent=2))
     meta = dict(sessions=tr_idx.sessions, frames=len(tr), v_max=tr_idx.v_max, w_max=tr_idx.w_max,
-                label_shift=args.label_shift, val_loss=None)
+                label_shift=args.label_shift, val_loss=None,
+                blocked_labels=dict(positive=n_pos, negative=n_neg), blocked_trained=blocked_trained)
     print(f"model {args.size}/{args.head} aux={args.aux}: {config['params']:,} params, "
           f"{config['macs'] / 1e6:.1f} MMACs; device {dev}; {steps} steps x {args.epochs} epochs", flush=True)
 

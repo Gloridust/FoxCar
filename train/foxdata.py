@@ -20,6 +20,8 @@
       接管时只打方向、没给油门的帧（auto 下接管是人完全控制，车会减速）：转向是纠偏示范，油门不是，只用转向；
     - auto_steer 未接管：转向来自模型、油门来自人 → 只用 throttle；
     - auto 未接管：steer/throttle 就是模型自己的输出，不当标签（只在有受阻标签时留给 blocked 头）；
+    - 手动时只打方向、油门为零（原地转向）的帧仍按静止帧丢掉：多半是摆车；只留转向标签的话，
+      这些画面里的油门不受约束，模型可能边转边往前开。要学原地转向脱困，等录制有测距（受阻标签）再定；
     - agent：指令来自技能执行器，不用；
     - nn_steer / nn_throttle / nn_blocked 永远不当标签。
 """
@@ -193,7 +195,8 @@ def build_index(session_dirs, label_shift: int = 0, drop_idle: bool = True, bloc
     """把若干会话转成样本表。
 
     label_shift=k：第 i 帧的图像配第 i+k 帧的 steer/throttle（补偿人的反应延迟）。
-    aux = [v_i / v_max, w_i / w_max, steer_{i+k-1}, throttle_{i+k-1}]（板端喂的是自己上一帧的输出）。
+    aux = [v_i / v_max, w_i / w_max, steer_{i+k-1}, throttle_{i+k-1}]（板端喂的是自己上一帧的输出），裁剪到 ±1。
+    没接编码器时 v、w 为 null，用指令速度 cmd_v、cmd_w 代替，和板端（app.cpp）一致；起步帧的判断也用它。
     drop_idle：丢掉「油门为零、前方没受阻」的帧（人为停车、松油门滑行、停着等待：画面里没有停车的理由，
     留着会教模型在空旷路面上无故输出零油门）。起步帧（油门 > 0）保留。
     """
@@ -233,7 +236,9 @@ def build_index(session_dirs, label_shift: int = 0, drop_idle: bool = True, bloc
             if not jpg.exists():
                 stats["missing_jpg"] += 1
                 continue
-            v = _f(r["v"])
+            # 没接编码器时 v、w 为 null：用指令速度，和板端喂 aux 的方式一致
+            v = _f(r["v"]) if r["v"] is not None else _f(r.get("cmd_v"))
+            w = _f(r["w"]) if r["w"] is not None else _f(r.get("cmd_w"))
             st, th = _f(lab["steer"]), _f(lab["throttle"])
             if t_ok and drop_idle and abs(th) < 0.02 and b != 1:
                 if s_ok and lab.get("takeover"):
@@ -247,7 +252,7 @@ def build_index(session_dirs, label_shift: int = 0, drop_idle: bool = True, bloc
             stats["throttle_masked"] += not t_ok
             stats["takeover"] += wgt != 1.0
             p = rows[j - 1] if j - 1 >= 0 else None
-            aux = [np.clip(v / v_max, -1, 1), np.clip(_f(r["w"]) / w_max, -1, 1),
+            aux = [np.clip(v / v_max, -1, 1), np.clip(w / w_max, -1, 1),
                    _f(p["steer"]) if p else 0.0, _f(p["throttle"]) if p else 0.0]
             idx.frames.append(str(jpg))
             idx.steer.append(st)

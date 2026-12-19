@@ -26,7 +26,8 @@ OPSET = 12
 
 
 def sidecar(name: str, aux_enabled: bool, v_max: float, w_max: float, label_shift: int,
-            sessions: list[str], frames: int, val_loss: float | None) -> dict:
+            sessions: list[str], frames: int, val_loss: float | None,
+            blocked_trained: bool = True, blocked_labels: dict | None = None) -> dict:
     """说明文件，键与 docs/data-format.md「说明文件」一致（量化信息写在转换报告 <名字>.report.json 里）。"""
     return {
         "schema": 1,
@@ -36,11 +37,14 @@ def sidecar(name: str, aux_enabled: bool, v_max: float, w_max: float, label_shif
         "aux_enabled": bool(aux_enabled),
         "outputs": ["steer", "throttle", "blocked"],
         "blocked_activation": "tanh01",
+        # 受阻头是否同时见过受阻、不受阻两类标签；false 时板端的技能和受阻禁止前进不用它
+        "blocked_trained": bool(blocked_trained),
         "v_max": float(v_max),
         "w_max": float(w_max),
         "label_shift_frames": int(label_shift),
         "train": {"sessions": list(sessions), "frames": int(frames),
-                  "val_loss": None if val_loss is None else round(float(val_loss), 6)},
+                  "val_loss": None if val_loss is None else round(float(val_loss), 6),
+                  "blocked_labels": blocked_labels},
     }
 
 
@@ -111,13 +115,15 @@ def main() -> None:
         torch.manual_seed(0)
         model = build_model(args.size, aux_enabled=args.aux, head=args.head).eval()
         meta = dict(aux_enabled=args.aux, v_max=0.5, w_max=3.0, label_shift=0,
-                    sessions=[], frames=0, val_loss=None)
+                    sessions=[], frames=0, val_loss=None, blocked_trained=False)
     else:
         model, ck = load_checkpoint(args.ckpt)
         cm = ck["meta"]
         meta = dict(aux_enabled=ck["config"]["aux_enabled"], v_max=cm["v_max"], w_max=cm["w_max"],
                     label_shift=cm["label_shift"], sessions=cm["sessions"], frames=cm["frames"],
-                    val_loss=cm.get("val_loss"))
+                    val_loss=cm.get("val_loss"),
+                    # 旧检查点没有这两项：按以前的行为当作训练过
+                    blocked_trained=cm.get("blocked_trained", True), blocked_labels=cm.get("blocked_labels"))
     export(model, out)
     info = check(model, out)
     out.with_suffix(".json").write_text(json.dumps(sidecar(name, **meta), ensure_ascii=False, indent=2) + "\n")

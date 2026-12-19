@@ -274,7 +274,7 @@ Controller::Output Controller::update(int64_t now, bool enc_ok, int64_t enc_l, i
                 steer = nn_.steer;
                 thr = nn_throttle_deadband(nn_.throttle, p_.nn_deadband);
                 // 受阻禁止前进（默认关闭）：概率超过 blocked_stop 进入，降到 blocked_release 以下解除
-                if (p_.blocked_stop <= 0) {
+                if (p_.blocked_stop <= 0 || !nn_.blocked_valid) {
                     gate_ = false;
                 } else if (!gate_ && nn_.blocked > p_.blocked_stop) {
                     gate_ = true;

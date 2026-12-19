@@ -189,7 +189,7 @@ int pilot_files(const std::string& model, int argc, char** argv) {
         NnOutput out;
         if (!pilot->run(in, &out)) return 1;
         json j = {{"file", argv[i]}, {"steer", out.steer}, {"throttle", out.throttle}, {"blocked", out.blocked},
-                  {"aux", {aux[0], aux[1], aux[2], aux[3]}}};
+                  {"blocked_valid", out.blocked_valid}, {"aux", {aux[0], aux[1], aux[2], aux[3]}}};
         printf("%s\n", j.dump().c_str());
     }
     return 0;

@@ -332,6 +332,16 @@ static void test_controller() {
         r.ctrl.set_mode(Mode::Manual);
         r.step();
         CHECK(!r.ctrl.state().blocked_gate);
+        // 受阻输出没训练过的模型（blocked_valid=false）：不门控
+        r.step(20);  // 等前面网页接管的指令过期，免得又算接管
+        r.ctrl.set_mode(Mode::Auto);
+        nn.blocked_valid = false;
+        nn.throttle = 0.5f;
+        for (int i = 0; i < 10; i++) {
+            r.ctrl.nn_input(nn, r.t);
+            r.step();
+        }
+        CHECK(!r.ctrl.state().blocked_gate && r.ctrl.state().throttle == 0.5f);
     }
     {
         // 电池：持续低于截止电压 3 秒后断电
@@ -393,7 +403,16 @@ static void test_skills() {
     c.now += 20000000LL;
     fc = sk.step(c);
     CHECK(fc.active && std::fabs(fc.throttle - 0.6f) < 1e-6f);
-    sk.cancel("c", "test");
+    // 受阻输出没训练过时，技能不因 blocked 失败
+    c.nn.blocked = 0.95f;
+    c.nn.blocked_valid = false;
+    c.now += 20000000LL;
+    fc = sk.step(c);
+    CHECK(fc.active && results.size() == 2);
+    c.nn.blocked_valid = true;  // 训练过的受阻输出照常让技能失败
+    c.now += 20000000LL;
+    sk.step(c);
+    CHECK(results.size() == 3 && results[2].state == "failed" && results[2].detail["reason"] == "blocked");
 }
 
 namespace {

@@ -30,6 +30,9 @@ struct Pose2D {
 struct NnOutput {
     bool valid = false;
     float steer = 0, throttle = 0, blocked = 0;  // blocked 是 0..1 的概率
+    // 受阻输出是否可用：说明文件 blocked_trained=false（训练时缺「受阻」或「不受阻」标签）时为 false，
+    // 技能和受阻禁止前进都不用它。录制和遥测仍然照记原始值
+    bool blocked_valid = true;
     float ms = 0;                                // 单次推理耗时
     int64_t t_ns = 0;                            // 对应图像的时间戳
 };

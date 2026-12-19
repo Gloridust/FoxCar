@@ -117,7 +117,7 @@
 5. **安全限制**：检测到堵转（占空比够大但轮速接近零超过 `stall_time_s`）→ 停车并发 `stall` 事件，指令回零后解除；电池电压低于 `battery_low_v` 时限速一半，低于 `battery_cutoff_v` 持续 3 秒停车。（规划中：接测距模块后，前方距离小于停车距离时油门上限为 0。还没实现。）
    `auto` 模式下对模型输出的两条处理（只改指令，录制的 `nn_*` 仍是模型原始输出）：
    - **油门死区**：模型油门绝对值小于 `nn_throttle_deadband`（0.1）时当作 0。模型想停车时油门输出常在 0.04~0.09，经过电机死区补偿会变成缓慢前蹭。`agent` 模式的 `follow_model` 技能同样处理。
-   - **受阻禁止前进**（默认关闭）：`auto_blocked_stop` 设成大于 0（例如 0.8）后，模型的受阻概率超过它就禁止前进（只能转向、后退），降到 `auto_blocked_release`（0.5）以下才解除，进入和解除时分别发 `blocked`、`blocked_clear` 事件。人工接管期间重新计时。持续禁止前进超过 `auto_blocked_timeout_s`（5 秒）就切回 `manual` 并发 `blocked_timeout` 事件：误报时不会一直停着，真有障碍时也不会在人走近后突然起步。技能自己检查受阻（阈值固定 0.8），不受这几个参数影响。
+   - **受阻禁止前进**（默认关闭）：`auto_blocked_stop` 设成大于 0（例如 0.8）后，模型的受阻概率超过它就禁止前进（只能转向、后退），降到 `auto_blocked_release`（0.5）以下才解除，进入和解除时分别发 `blocked`、`blocked_clear` 事件。人工接管期间重新计时。持续禁止前进超过 `auto_blocked_timeout_s`（5 秒）就切回 `manual` 并发 `blocked_timeout` 事件：误报时不会一直停着，真有障碍时也不会在人走近后突然起步。技能自己检查受阻（阈值固定 0.8），不受这几个参数影响。模型的说明文件写了 `blocked_trained: false`（训练数据缺受阻或不受阻标签，见 [data-format.md](data-format.md)）时，技能和这条规则都不用它的受阻输出。
 6. **限幅与斜坡**：速度不超过 `v_max`、`w_max`，加速度不超过 `accel_max`，减速允许两倍。
 
 另外两条兜底：
@@ -169,7 +169,7 @@
 | `failed` | 说明文字 | 参数超范围或技能名未知，立即返回 |
 | `failed` | `timeout` | 超时（按距离和速度估算再乘 2） |
 | `failed` | `stall` | 堵转 |
-| `failed` | `blocked` | 模型判断前方受阻（`blocked` > 0.8） |
+| `failed` | `blocked` | 模型判断前方受阻（`blocked` > 0.8；模型的受阻输出没训练过时不检查） |
 | `failed` | `no_model` | `follow_model` 但没有模型 |
 | `aborted` | `estop` | 执行中急停 |
 | `aborted` | `takeover` | 执行中人工接管 |

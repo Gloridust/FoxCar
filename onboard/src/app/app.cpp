@@ -467,8 +467,10 @@ void App::on_camera_frame(const Nv12View& frame, int64_t t_ns, uint64_t) {
             PilotInput in;
             in.frame = frame;
             in.t_ns = t_ns;
-            in.aux[0] = s.odom.measured ? static_cast<float>(s.odom.v / p.v_max) : static_cast<float>(s.cmd_v / p.v_max);
-            in.aux[1] = s.odom.measured ? static_cast<float>(s.odom.w / p.w_max) : static_cast<float>(s.cmd_w / p.w_max);
+            // 与 train/foxdata.py 一致：没接编码器时用指令速度，裁剪到 ±1
+            double v = s.odom.measured ? s.odom.v : s.cmd_v, w = s.odom.measured ? s.odom.w : s.cmd_w;
+            in.aux[0] = static_cast<float>(clamp(v / p.v_max, -1.0, 1.0));
+            in.aux[1] = static_cast<float>(clamp(w / p.w_max, -1.0, 1.0));
             in.aux[2] = s.steer;
             in.aux[3] = s.throttle;
             if (pilot_->run(in, &nn)) {

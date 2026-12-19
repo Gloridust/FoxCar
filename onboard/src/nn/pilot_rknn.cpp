@@ -145,6 +145,7 @@ public:
         height_ = sidecar_.value("/input/height"_json_pointer, 96);
         aux_enabled_ = sidecar_.value("aux_enabled", false);
         tanh01_ = sidecar_.value("blocked_activation", std::string("tanh01")) == "tanh01";
+        blocked_trained_ = sidecar_.value("blocked_trained", true);  // 旧说明文件没有这一项：照旧使用
         double model_vmax = sidecar_.value("v_max", v_max_);
         if (std::fabs(model_vmax - v_max_) > 1e-6) {
             if (err) *err = "模型的 v_max=" + std::to_string(model_vmax) + " 与当前配置 " + std::to_string(v_max_) + " 不一致";
@@ -241,6 +242,9 @@ public:
         path_ = path;
         loaded_ = true;
         if (aux_enabled_ && aux_idx_ < 0) LOGW("说明文件 aux_enabled=true，但模型只有图像输入，忽略 aux");
+        if (!blocked_trained_)
+            LOGW("模型的受阻输出没有训练过（说明文件 blocked_trained=false，训练数据缺受阻或不受阻标签），"
+                 "技能和受阻禁止前进不会用它");
         return true;
     }
 
@@ -277,6 +281,7 @@ public:
         out->steer = clamp(y0, -1.0f, 1.0f);
         out->throttle = clamp(y1, -1.0f, 1.0f);
         out->blocked = tanh01_ ? clamp((y2 + 1) / 2, 0.0f, 1.0f) : 1.0f / (1.0f + std::exp(-y2));
+        out->blocked_valid = blocked_trained_;
         out->t_ns = in.t_ns;
         out->ms = static_cast<float>((mono_ns() - t0) / 1e6);
         out->valid = true;
@@ -289,6 +294,7 @@ public:
         j["name"] = sidecar_.value("name", "");
         j["input"] = {{"width", width_}, {"height", height_}};
         j["aux"] = aux_idx_ >= 0 && aux_enabled_;
+        j["blocked_trained"] = blocked_trained_;
         j["init_ms"] = std::round(init_ms_ * 10) / 10;
         j["weight_kb"] = weight_bytes_ / 1024;
         j["internal_kb"] = internal_bytes_ / 1024;
@@ -323,7 +329,7 @@ private:
     rknn_tensor_mem* out_mem_ = nullptr;
     int n_inputs_ = 0, img_idx_ = -1, aux_idx_ = -1;
     int width_ = 160, height_ = 96;
-    bool aux_enabled_ = false, tanh01_ = true, loaded_ = false;
+    bool aux_enabled_ = false, tanh01_ = true, loaded_ = false, blocked_trained_ = true;
     bool warned_size_ = false, warned_run_ = false;
     nlohmann::json sidecar_;
     std::string path_, api_version_, drv_version_;

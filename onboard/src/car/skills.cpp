@@ -153,8 +153,8 @@ SkillRunner::Cmd SkillRunner::step(const Ctx& c) {
         a.progress = std::fabs(target_angle) > 1e-6 ? clamp(turned / target_angle, 0.0, 1.0) : 1.0;
         return false;
     };
-    // 前方受阻（模型给出 blocked 概率）时停止向前的技能
-    bool blocked = c.nn.valid && c.nn.blocked > 0.8f;
+    // 前方受阻（模型给出 blocked 概率）时停止向前的技能；模型的受阻输出没训练过时不用
+    bool blocked = c.nn.valid && c.nn.blocked_valid && c.nn.blocked > 0.8f;
 
     if (a.name == "stop") {
         done = true;

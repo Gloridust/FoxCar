@@ -83,8 +83,12 @@
 - `mode` 是 `auto_steer` 且没接管：油门来自人，转向来自模型，只能用油门（这时 `src` 记的是 `nn`）。
 - `mode` 是 `agent`：指令来自技能执行器，不当驾驶标签。
 - 油门为零、前方又没受阻的帧（停着、松油门滑行）默认丢掉：画面里没有停下的理由，留着会教模型在空旷路面上无故停车。
+  手动时只打方向、油门为零（原地转向）的帧也算这一类：多半是摆车；只留转向标签的话，这些画面里的油门不受约束，
+  模型可能边转边往前开。要学原地转向脱困，等录制有测距（受阻标签）以后再定。
 
 受阻标签从已有字段推出：`tof_mm` 小于阈值，或者堵转事件之前的若干帧，记为受阻；没装测距又没堵转的帧记为未知，不计这一项损失。具体规则见 `train/foxdata.py`。
+
+**没装测距时受阻输出学不出来。** 这时只有堵转前的几帧是「受阻」，没有「不受阻」的帧，硬训会把受阻输出推成永远受阻。训练脚本发现受阻标签只缺一类时就不训练它，在说明文件里写 `blocked_trained: false`；板端加载这样的模型会提示，技能和受阻禁止前进都不用它的受阻输出（录制和遥测里仍记原始值）。要让车学会在障碍物前停车，录制时需要测距模块。
 
 **标签对齐。** `steer`、`throttle` 取该帧时间戳时刻生效的指令。人的反应有延迟，训练时可以把标签整体往后错几帧（训练参数 `label_shift`），录制端不做处理。
 
@@ -102,7 +106,7 @@
 | 张量 | 形状 | 说明 |
 | --- | --- | --- |
 | 输入 `image` | `[1, 96, 160, 3]` uint8，NHWC，RGB | 原始像素。除以 255 由转换时的 `mean=0`、`std=255` 做进模型 |
-| 输入 `aux`（可选） | `[1, 4, 1, 1]` float | `[v / v_max, w / w_max, 上一帧 steer, 上一帧 throttle]`。说明文件里 `aux_enabled=false` 时板端喂全零 |
+| 输入 `aux`（可选） | `[1, 4, 1, 1]` float | `[v / v_max, w / w_max, 上一帧 steer, 上一帧 throttle]`，裁剪到 ±1。没接编码器（`v`、`w` 为 null）时用 `cmd_v`、`cmd_w`，训练和板端一致。说明文件里 `aux_enabled=false` 时板端喂全零 |
 | 输出 `out` | `[1, 3, 1, 1]` float | `tanh([steer, throttle, blocked])`，都在 [-1, 1]。受阻概率 = (y + 1) / 2 |
 
 为什么都是 4 维：RV1106 的运行时只稳定支持 4 维输入输出，所以模型头用 1×1 卷积，不用全连接层。
@@ -129,12 +133,16 @@
   "aux_enabled": false,
   "outputs": ["steer", "throttle", "blocked"],
   "blocked_activation": "tanh01",
+  "blocked_trained": true,
   "v_max": 0.5,
   "w_max": 3.0,
   "label_shift_frames": 0,
-  "train": {"sessions": ["2026-12-20_001"], "frames": 12000, "val_loss": 0.031}
+  "train": {"sessions": ["2026-12-20_001"], "frames": 12000, "val_loss": 0.031,
+            "blocked_labels": {"positive": 820, "negative": 9400}}
 }
 ```
 
 - `blocked_activation`：`tanh01` 表示第三个输出是 tanh 值，概率 = (y + 1) / 2；`sigmoid` 表示它是 logit。
+- `blocked_trained`：受阻输出训练时是否同时见过「受阻」和「不受阻」两类标签（数量见 `train.blocked_labels`）。
+  `false` 时板端的技能和受阻禁止前进不用它。没有这一项（旧模型）按 `true` 处理。
 - 板端加载时校验 `schema`、输入尺寸和 `v_max`，不一致就拒绝加载，并发 `model` 事件。换了 `v_max` 要重新训练或改说明文件，因为油门的含义是 `v_max` 的比例。
