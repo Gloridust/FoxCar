@@ -217,7 +217,7 @@ bool PwmOut::open(const std::string& chip, int channel, int64_t period_ns, std::
     }
     if (chip_dir_.empty() || !is_dir(chip_dir_)) {
         if (err)
-            *err = "找不到 PWM 控制器 " + chip + "（设备树里可能没启用，用 luckfox-config 打开对应 PWM）";
+            *err = "找不到 PWM 控制器 " + chip + "（出厂设备树里没启用：先用 luckfox-config 关闭 RGB 屏并重启，再按 firmware/ 的说明打开 PWM8/9）";
         return false;
     }
     channel_ = channel;

@@ -2,7 +2,7 @@
 
 引脚信息读自 Luckfox 官方 wiki 的 [Pico Ultra / Ultra W 引脚图](https://wiki.luckfox.com/assets/images/Luckfox-Pico-Ultra-details-inter-c0ec793caf55f7bbad03bd1e91fea528.webp)，是我从图片上人工转录的，接线前请对照原图核对一遍。
 
-2026-12-19 在出厂系统的板子上核实过：分配给电机和编码器的 GPIO 都没被占用；PWM8、PWM9 默认关闭，需要打开；ADC 通道 0 有上拉，电池改接通道 1。详见 [evaluation.md](evaluation.md)。接上电机实测之前，引脚分配仍是草案，不要焊死。
+2026-12-19 在出厂系统的板子上核实过：分配给电机和编码器的引脚（GPIO1_C0–D3）复用被 RGB 屏占着，要先关屏；PWM8、PWM9 默认关闭，需要打开；ADC 通道 0 有上拉，电池改接通道 1。详见 [evaluation.md](evaluation.md)。接上电机实测之前，引脚分配仍是草案，不要焊死。
 
 ## 物料清单
 
@@ -66,7 +66,7 @@
 
 ## 可用引脚
 
-出厂镜像里 PWM8、PWM9 是关闭的，要用 `luckfox-config` 或设备树覆盖打开，见 [firmware/](../firmware/)。草案用到的其他 GPIO 在出厂系统里都没被占用，SPI0 也没启用（上板核实）。
+出厂镜像把 GPIO1_C0–C7、D0–D3 的引脚复用配给了 RGB 屏（上板核实），先用 `luckfox-config` 关闭 RGB 屏并重启。PWM8、PWM9 也是关闭的，关屏后用设备树覆盖打开，见 [firmware/](../firmware/)。SPI0 没启用。
 
 **排针一**
 

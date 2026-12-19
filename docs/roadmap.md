@@ -9,7 +9,7 @@
 目标：确认硬件假设，拿到所有「待测」数据。
 
 - ✅ 烧录 Buildroot 镜像，用 adb 连上。WiFi 入网 🟡。
-- 🟡 验证 [hardware.md](hardware.md) 里的引脚分配：GPIO 都空闲，PWM8/9 要在设备树里打开。
+- 🟡 验证 [hardware.md](hardware.md) 里的引脚分配：引脚复用被 RGB 屏占着，要先关屏；PWM8/9 要在设备树里打开。
 - ⬜ 让电机转起来，读到编码器脉冲，测堵转电流。
 - ✅ 搭好交叉编译环境（`scripts/fetch_deps.sh`），自己的程序在板上跑通 RKMPI 硬件编码和 RKNN 推理。
 - 🟡 编译自己的固件：内核开启 HID 和蓝牙 HID，BlueZ 开启 HID/HOG 插件。出厂系统已有 hostapd 和 dnsmasq，不用加。配置改动在 `firmware/`。
