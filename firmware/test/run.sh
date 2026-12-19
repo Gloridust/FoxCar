@@ -40,7 +40,7 @@ echo "==> install-stock.sh（假 adb）"
 FW_DOCKER_ARGS="--network none" fw_docker_run sh /fw/test/install-stock-test.sh || rc=1
 
 echo "==> shellcheck"
-files="overlay/usr/bin/foxcar-wifi overlay/usr/bin/foxcar-bt overlay/etc/init.d/S35foxcar-modules
+files="overlay/usr/bin/foxcar-wifi overlay/usr/bin/foxcar-bt overlay/usr/bin/foxcar-udisk overlay/etc/init.d/S35foxcar-modules
 overlay/etc/init.d/S98foxcar-net overlay/etc/init.d/S99foxcar install-stock.sh apply-sdk.sh
 kernel/build-modules.sh kernel/check-config.sh kernel/compare-kallsyms.sh buildroot/build-bluez.sh
 dts/check-dtbo.sh docker/env.sh test/run.sh test/inner.sh test/install-stock-test.sh"

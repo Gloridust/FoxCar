@@ -16,7 +16,12 @@ const std::vector<ConfigItem>& config_items() {
         {"portal_port", "80", false, "强制门户端口：热点模式下手机连上后自动弹出遥控页，0 表示不监听"},
         {"web_root", "/usr/share/foxcar/web", false, "遥控网页目录"},
         {"data_dir", "/opt/foxcar/data", false, "录制数据目录。放在 6GB 的系统分区；/userdata 只有 256MB，只够录几分钟"},
-        {"record_min_free_mb", "300", false, "剩余空间低于这个值就停止录制（给系统留余量）"},
+        {"record_usb_dir", "/mnt/udisk", false,
+         "U 盘挂载点。这里挂着可写的 U 盘时，录制优先存到 U 盘的 foxcar 目录，否则存 data_dir；留空表示不用 U 盘"},
+        {"record_usb_split_frames", "1800", false,
+         "U 盘是 FAT32 或 exFAT 时每个会话最多多少帧（1800 帧约 90 秒），满了自动接着录下一个会话；0 表示不分段。"
+         "这两种文件系统一个目录里文件越多，新建文件越慢"},
+        {"record_min_free_mb", "300", false, "系统分区剩余空间低于这个值就停止录制（给系统留余量）；U 盘上固定留 64MB"},
         {"model_path", "/userdata/foxcar/models/pilot.rknn", false, "驾驶模型，旁边需有同名 .json 说明文件"},
         {"car_id", "foxcar-1", false, "车辆名称，写入录制数据"},
         {"runtime_conf", "/userdata/foxcar/runtime.conf", false, "在线修改的参数保存在这里，启动时覆盖本文件"},

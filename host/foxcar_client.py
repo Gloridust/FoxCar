@@ -192,21 +192,25 @@ class FoxCar:
         return self.get("/api/config")["config"]
 
     def sessions(self) -> list[dict]:
+        """两个存储（U 盘、车上）里的会话；每条的 storage 是 "usb" 或 "internal"。"""
         return self.get("/api/sessions")["sessions"]
 
-    def delete_session(self, sid: str) -> dict:
-        return self.request("DELETE", f"/api/sessions/{sid}")
+    def delete_session(self, sid: str, storage: str | None = None) -> dict:
+        """storage 不给时板端先找 U 盘再找车上；同名会话两边都有时要指定。"""
+        return self.request("DELETE", f"/api/sessions/{sid}" + (f"?storage={storage}" if storage else ""))
 
     def snapshot(self) -> bytes:
         with urllib.request.urlopen(self.base + "/snapshot.jpg", timeout=self.timeout) as resp:
             return resp.read()
 
-    def download_session(self, sid: str, dest_dir: str | Path, progress: Callable[[int, int], None] | None = None) -> Path:
-        """下载会话 tar 并解压到 dest_dir/<sid>/，返回该目录。"""
+    def download_session(self, sid: str, dest_dir: str | Path, progress: Callable[[int, int], None] | None = None,
+                         storage: str | None = None) -> Path:
+        """下载会话 tar 并解压到 dest_dir/<sid>/，返回该目录。storage 的含义同 delete_session。"""
         dest_dir = Path(dest_dir)
         dest_dir.mkdir(parents=True, exist_ok=True)
         tmp = dest_dir / f".{sid}.tar.part"
-        with urllib.request.urlopen(f"{self.base}/api/sessions/{sid}.tar", timeout=60) as resp:
+        q = f"?storage={storage}" if storage else ""
+        with urllib.request.urlopen(f"{self.base}/api/sessions/{sid}.tar{q}", timeout=60) as resp:
             total = int(resp.headers.get("Content-Length") or 0)
             got = 0
             with open(tmp, "wb") as f:

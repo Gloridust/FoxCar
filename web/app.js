@@ -185,7 +185,7 @@
         const level = ['info', 'warn', 'error'].includes(m.level) ? m.level : 'info';
         const msg = m.msg || m.code || '事件';
         logEvent(level, msg + (m.code ? `（${m.code}）` : ''));
-        toast(msg, level);
+        if (m.code !== 'record_split') toast(msg, level);   // U 盘上每 90 秒分一段，只记日志不弹提示
         if (level !== 'info') buzz(40);
         break;
       }
@@ -571,7 +571,7 @@
     $('rec-pill').hidden = !rec;
     if (rec) {
       setText($('rec-text'), `REC ${t.rec_session || ''} · ${isNum(t.rec_frames) ? t.rec_frames : 0} 帧`
-        + (t.rec_dropped > 0 ? ` · 丢 ${t.rec_dropped}` : ''));
+        + (t.rec_dropped > 0 ? ` · 丢 ${t.rec_dropped}` : '') + (t.rec_storage === 'usb' ? ' · U 盘' : ''));
     }
     $('btn-rec').classList.toggle('on', rec);
     setText($('btn-rec'), rec ? '■ 停止录制' : '● 录制');
@@ -900,7 +900,16 @@
         const ul = $('sess-list');
         ul.textContent = '';
         const list = d.sessions || [];
-        if (isNum(d.free_mb)) ul.append(h('li', { class: 'muted', text: `车上剩余空间 ${d.free_mb >= 1024 ? (d.free_mb / 1024).toFixed(1) + ' GB' : d.free_mb + ' MB'}` }));
+        const size = (mb) => mb >= 1024 ? (mb / 1024).toFixed(1) + ' GB' : mb + ' MB';
+        const usb = obj(d.usb);
+        const toUsb = d.record_to === 'usb';
+        if (usb.mounted) {
+          ul.append(h('li', { class: 'muted', text: `U 盘：${usb.writable === false ? '只读' : '可写'}${isNum(usb.free_mb) ? '，剩余 ' + size(usb.free_mb) : ''}`
+            + (toUsb ? '，录制存这里' : d.record_note ? `，${d.record_note}，录制存车上` : '') }));
+        } else if (usb.dir) {
+          ul.append(h('li', { class: 'muted', text: '没有插 U 盘，录制存车上' }));
+        }
+        if (isNum(d.free_mb)) ul.append(h('li', { class: 'muted', text: `车上剩余空间 ${size(d.free_mb)}` }));
         if (!list.length) ul.append(h('li', { class: 'muted', text: '还没有录制会话' }));
         for (const s of list) {
           const id = s.id || s.session || s.name;
@@ -911,19 +920,22 @@
           if (isNum(s.bytes)) bits.push(fmtBytes(s.bytes));
           if (s.created) bits.push(fmtDate(s.created));
           const rec = s.recording === true || s.active === true;   // onboard 用 active
-          const url = '/api/sessions/' + encodeURIComponent(id) + '.tar';
+          const st = s.storage === 'usb' || s.storage === 'internal' ? s.storage : '';
+          const q = st ? '?storage=' + st : '';
+          const url = '/api/sessions/' + encodeURIComponent(id) + '.tar' + q;
           ul.append(h('li', null,
-            h('div', { class: 'grow' }, h('div', { class: 't', text: id }), h('div', { class: 's', text: (rec ? '录制中 · ' : '') + bits.join(' · ') })),
+            h('div', { class: 'grow' }, h('div', { class: 't', text: id }),
+              h('div', { class: 's', text: (rec ? '录制中 · ' : '') + (st === 'usb' ? 'U 盘 · ' : '') + bits.join(' · ') })),
             rec ? null : h('a', { class: 'btn small', href: url, download: id + '.tar', text: '下载' }),
-            h('button', { class: 'btn small ghost-bad', type: 'button', text: '删除', disabled: rec, onclick: (e) => this.del(id, e.currentTarget) })));
+            h('button', { class: 'btn small ghost-bad', type: 'button', text: '删除', disabled: rec, onclick: (e) => this.del(id, st, e.currentTarget) })));
         }
       } catch (e) { showErr('sess-err', '读取会话失败：' + e.message); }
     },
-    async del(id, btn) {
-      if (!confirm(`删除会话 ${id}？车上的数据会被删除，无法恢复。`)) return;
+    async del(id, st, btn) {
+      if (!confirm(`删除会话 ${id}？${st === 'usb' ? 'U 盘上' : '车上'}的数据会被删除，无法恢复。`)) return;
       clearErr('sess-err');
       await busy(btn, '删除中…', async () => {
-        try { await api('DELETE', '/api/sessions/' + encodeURIComponent(id)); toast('已删除 ' + id); this.load(); } catch (e) { showErr('sess-err', `删除 ${id} 失败：${e.message}`); }
+        try { await api('DELETE', '/api/sessions/' + encodeURIComponent(id) + (st ? '?storage=' + st : '')); toast('已删除 ' + id); this.load(); } catch (e) { showErr('sess-err', `删除 ${id} 失败：${e.message}`); }
       });
     },
   };

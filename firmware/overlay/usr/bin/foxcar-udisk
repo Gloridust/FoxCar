@@ -1,0 +1,94 @@
+#!/bin/sh
+# shellcheck shell=dash
+# foxcar-udisk：U 盘自动挂载。由 udev 规则 /etc/udev/rules.d/61-foxcar-udisk.rules 调用：
+#
+#   foxcar-udisk add <设备名>      设备名是内核名，比如 sda1（没有分区表的盘是 sda）
+#   foxcar-udisk remove <设备名>
+#
+# 只挂一个盘，挂到 /mnt/udisk（出厂 luckfox-config 备份功能也用这个位置）。
+# foxcar 守护进程开始录制时看 /mnt/udisk 是否挂着可写的盘，是就录到盘上的 foxcar/ 目录。
+# 支持 vfat（FAT32）、exfat、ext4/ext3/ext2；NTFS 出厂系统没有驱动，请格式化成 exFAT。
+#
+# 挂载选项不要加 flush：vfat 的 flush 让每次关闭文件都等最多 100ms，
+# 板上实测每秒只能写 2–3 个文件，录制每秒要写 20 个。
+#
+# 前提：USB 要在主机模式（luckfox-config → Advanced Options → USB → host，重启生效），
+# 并且 USB-C 口不供电（用排针 5V 供电），板子才会切到 USB-A 口。见 firmware/README.md。
+#
+# 可用环境变量覆盖（测试用）：FOXCAR_UDISK_MNT
+
+export LC_ALL=C
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+MNT=${FOXCAR_UDISK_MNT:-/mnt/udisk}
+act=$1
+dev=$2
+
+log() {
+	logger -t foxcar-udisk "$*" 2>/dev/null
+	echo "foxcar-udisk: $*" >&2
+}
+
+# 当前挂在 $MNT 上的设备（/proc/mounts 里挂载点里的空格写成 \040，这里的路径没有空格）
+mounted_src() {
+	src=
+	while read -r s m _; do
+		[ "$m" = "$MNT" ] && src=$s
+	done </proc/mounts
+	echo "$src"
+}
+
+case "$dev" in
+"" | */* | .*)
+	log "设备名不合法：$dev"
+	exit 1
+	;;
+esac
+
+case "$act" in
+add)
+	[ -b "/dev/$dev" ] || exit 0
+	cur=$(mounted_src)
+	if [ -n "$cur" ]; then
+		log "$MNT 已经挂着 $cur，不再挂 /dev/$dev"
+		exit 0
+	fi
+	# util-linux 的 blkid 支持 -p（绕过缓存直接读盘）；busybox 的不支持，退回解析它的输出
+	type=$(blkid -p -o value -s TYPE "/dev/$dev" 2>/dev/null)
+	if [ -z "$type" ]; then
+		type=$(blkid "/dev/$dev" 2>/dev/null | sed -n 's/.* TYPE="\([^"]*\)".*/\1/p')
+	fi
+	case "$type" in
+	vfat | exfat | ext4 | ext3 | ext2) opts=rw,noatime ;;
+	"")
+		exit 0 # 有分区表的整盘没有文件系统，等分区自己的事件
+		;;
+	*)
+		log "/dev/$dev 是 $type，不支持；请格式化成 exFAT 或 FAT32"
+		exit 0
+		;;
+	esac
+	mkdir -p "$MNT"
+	if mount -t "$type" -o "$opts" "/dev/$dev" "$MNT"; then
+		log "已把 /dev/$dev（$type）挂到 $MNT"
+	else
+		log "挂载 /dev/$dev（$type）失败"
+		exit 1
+	fi
+	;;
+remove)
+	[ "$(mounted_src)" = "/dev/$dev" ] || exit 0
+	# 懒卸载：拔盘时可能还有文件开着（比如正在录制），先从目录树上摘掉，文件关掉后再真正释放
+	if umount -l "$MNT"; then
+		log "/dev/$dev 已拔出，卸载了 $MNT"
+	else
+		log "卸载 $MNT 失败"
+		exit 1
+	fi
+	;;
+*)
+	echo "用法：foxcar-udisk add|remove <设备名>" >&2
+	exit 2
+	;;
+esac
+exit 0

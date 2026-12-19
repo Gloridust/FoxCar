@@ -59,7 +59,8 @@ private:
     nlohmann::json script(const std::string& which, const std::vector<std::string>& args, int timeout_ms);
     nlohmann::json fake_script(const std::string& which, const std::vector<std::string>& args);
     void serve_mjpeg(const HttpRequest& req, HttpConn& conn);
-    void serve_tar(const std::string& id, HttpConn& conn);
+    void serve_tar(const std::string& id, const std::string& storage, HttpConn& conn);
+    nlohmann::json usb_json() const;
 
     Config& cfg_;
     bool sim_;

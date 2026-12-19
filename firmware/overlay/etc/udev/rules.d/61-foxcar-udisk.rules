@@ -1,0 +1,4 @@
+# FoxCar：U 盘插上自动挂到 /mnt/udisk，拔掉自动卸载（出厂规则 61-sd-cards-auto-mount 只管 SD 卡）。
+# 挂载逻辑在 /usr/bin/foxcar-udisk。拔出时设备已经不在了，不能再匹配上级的 usb 属性。
+ACTION=="add", SUBSYSTEM=="block", KERNEL=="sd[a-z]*", SUBSYSTEMS=="usb", RUN+="/usr/bin/foxcar-udisk add %k"
+ACTION=="remove", SUBSYSTEM=="block", KERNEL=="sd[a-z]*", RUN+="/usr/bin/foxcar-udisk remove %k"

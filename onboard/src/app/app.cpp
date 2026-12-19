@@ -89,7 +89,7 @@ void set_realtime(int prio, const char* what) {
 
 }  // namespace
 
-App::App(Config& cfg, bool sim) : cfg_(cfg), sim_(sim), ctrl_(cfg), recorder_(cfg.get("data_dir"), cfg.get_int("record_min_free_mb")) {}
+App::App(Config& cfg, bool sim) : cfg_(cfg), sim_(sim), ctrl_(cfg), recorder_(cfg.get("data_dir"), cfg.get("record_usb_dir"), cfg.get_int("record_min_free_mb")) {}
 
 App::~App() { stop(); }
 
@@ -154,6 +154,7 @@ bool App::start(std::string* err) {
         push_out(j.dump());
         LOGI("技能 %s(%s) 结束：%s %s", r.name.c_str(), r.id.c_str(), r.state.c_str(), r.detail.dump().c_str());
     });
+    recorder_.set_fat_max_frames(cfg_.get_int("record_usb_split_frames"));
     recorder_.set_event_handler([this](const std::string& l, const std::string& c, const std::string& m) {
         emit_event(l, c, m);
     });
@@ -326,9 +327,11 @@ bool App::start_recording(std::string* err) {
                        {"v_max", p.v_max},                     {"w_max", p.w_max},
                        {"counts_per_rev", p.counts_per_rev},   {"encoders", hal_->has_encoders()}};
     meta["notes"] = "";
-    std::string id;
-    if (!recorder_.start(meta, &id, err)) return false;
-    emit_event("info", "record_start", "开始录制 " + id);
+    Recorder::StartInfo si;
+    if (!recorder_.start(meta, &si, err)) return false;
+    if (!si.note.empty()) emit_event("warn", "record_storage", si.note + "，这次录到车上存储");
+    emit_event("info", "record_start",
+               "开始录制 " + si.session + (si.storage == "usb" ? "（U 盘）" : "（车上存储）"));
     return true;
 }
 
@@ -536,6 +539,7 @@ ojson App::telemetry_json() {
     t["rec_session"] = recorder_.active() ? json(recorder_.session()) : json(nullptr);
     t["rec_frames"] = recorder_.frames();
     t["rec_dropped"] = recorder_.dropped();
+    t["rec_storage"] = recorder_.active() ? json(recorder_.storage()) : json(nullptr);
     t["steer"] = num(s.steer);
     t["throttle"] = num(s.throttle);
     t["src"] = source_name(s.src);
@@ -736,7 +740,8 @@ json App::handle_message(const json& msg, const std::string& client) {
             return {{"type", "ack"}, {"of", "record"}, {"ok", false}, {"error", e}};
         }
         if (!on) stop_recording();
-        return {{"type", "ack"}, {"of", "record"}, {"ok", true}, {"session", recorder_.session()}};
+        return {{"type", "ack"}, {"of", "record"}, {"ok", true}, {"session", recorder_.session()},
+                {"storage", recorder_.storage()}};
     }
     if (type == "skill") {
         std::string id = msg.value("id", std::string("s-") + std::to_string(now % 100000));
@@ -826,12 +831,24 @@ void App::serve_mjpeg(const HttpRequest& req, HttpConn& conn) {
     }
 }
 
-void App::serve_tar(const std::string& id, HttpConn& conn) {
-    if (!recorder_.valid_id(id) || !is_dir(recorder_.session_dir(id))) {
+json App::usb_json() const {
+    Recorder::UsbStatus u = recorder_.usb_status();
+    json j = {{"dir", u.dir}, {"mounted", u.mounted}};
+    if (u.mounted) {
+        j["writable"] = u.writable;
+        j["fs"] = u.fstype;
+        j["free_mb"] = u.free_bytes >= 0 ? json(u.free_bytes >> 20) : json(nullptr);
+    }
+    return j;
+}
+
+void App::serve_tar(const std::string& id, const std::string& storage, HttpConn& conn) {
+    std::string dir = recorder_.find_session(id, storage);
+    if (dir.empty()) {
         conn.send_error(404, "没有这个会话");
         return;
     }
-    auto entries = tar_collect(recorder_.session_dir(id), id);
+    auto entries = tar_collect(dir, id);
     int64_t size = tar_stream_size(entries);
     conn.took_over = true;
     conn.set_send_timeout_ms(30000);
@@ -881,7 +898,9 @@ void App::setup_routes() {
                     {"camera", camera_ ? camera_->describe() : "无"},
                     {"rss_mb", num(process_rss_mb(), 1)},
                     {"data_dir", cfg_.get("data_dir")},
-                    {"free_mb", recorder_.free_bytes() >> 20}});
+                    {"free_mb", recorder_.free_bytes() >> 20},
+                    {"usb", usb_json()},
+                    {"record_to", recorder_.choose_target().storage}});
     });
     http_.route("GET", "/api/config", [this, ok_json](const HttpRequest&, HttpConn& c) {
         ok_json(c, {{"config", config_json()}});
@@ -907,12 +926,17 @@ void App::setup_routes() {
         json list = json::array();
         for (const auto& s : recorder_.list())
             list.push_back({{"id", s.id},
+                            {"storage", s.storage},
                             {"frames", s.frames},
                             {"bytes", s.bytes},
                             {"created", s.created},
                             {"duration_s", s.duration_s},
                             {"active", s.active}});
-        ok_json(c, {{"sessions", list}, {"free_mb", recorder_.free_bytes() >> 20}});
+        Recorder::Target t = recorder_.choose_target();
+        json j = {{"sessions", list}, {"free_mb", recorder_.free_bytes() >> 20}, {"usb", usb_json()},
+                  {"record_to", t.storage}};
+        if (!t.note.empty()) j["record_note"] = t.note;
+        ok_json(c, j);
     });
     http_.route_prefix("GET", "/api/sessions/", [this](const HttpRequest& r, HttpConn& c) {
         std::string rest = r.path.substr(std::string("/api/sessions/").size());
@@ -920,12 +944,12 @@ void App::setup_routes() {
             c.send_error(404, "用 /api/sessions/<id>.tar 下载");
             return;
         }
-        serve_tar(rest.substr(0, rest.size() - 4), c);
+        serve_tar(rest.substr(0, rest.size() - 4), r.param("storage"), c);
     });
     http_.route_prefix("DELETE", "/api/sessions/", [this, ok_json](const HttpRequest& r, HttpConn& c) {
         std::string id = r.path.substr(std::string("/api/sessions/").size());
         std::string e;
-        if (!recorder_.remove(id, &e)) {
+        if (!recorder_.remove(id, r.param("storage"), &e)) {
             c.send_error(e == "没有这个会话" ? 404 : 409, e);
             return;
         }

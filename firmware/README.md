@@ -38,6 +38,8 @@ firmware/
 ├── overlay/                    根文件系统覆盖层（两条路线共用）
 │   ├── usr/bin/foxcar-wifi     WiFi：status | scan | connect <ssid> <psk> | ap on|off
 │   ├── usr/bin/foxcar-bt       蓝牙：devices | scan <秒> | pair <mac> | remove <mac>
+│   ├── usr/bin/foxcar-udisk    U 盘挂载：add|remove <设备名>（由下面的 udev 规则调用）
+│   ├── etc/udev/rules.d/61-foxcar-udisk.rules  U 盘插上挂到 /mnt/udisk，拔掉卸载
 │   ├── etc/init.d/S35foxcar-modules  按顺序加载模块、关 ERTM（在 S40bluetoothd 之前）
 │   ├── etc/init.d/S98foxcar-net      开机配网：有保存的 WiFi 就连，30 秒连不上或没有就开热点
 │   ├── etc/init.d/S99foxcar          启动 foxcar 守护进程：重启退避、safe-stop、日志轮转
@@ -115,9 +117,9 @@ firmware/install-stock.sh --apply    # 先做同样的检查，通过了才执�
 - 新 bluetoothd 依赖的库在板上都有。
 
 装到板上的位置：模块 `/oem/usr/ko/foxcar/`，bluetoothd 替换 `/usr/libexec/bluetooth/bluetoothd`
-（原文件留在 `bluetoothd.stock`），脚本 `/usr/bin/foxcar-wifi`、`/usr/bin/foxcar-bt`，
+（原文件留在 `bluetoothd.stock`），脚本 `/usr/bin/foxcar-wifi`、`/usr/bin/foxcar-bt`、`/usr/bin/foxcar-udisk`，
 启动脚本 `/etc/init.d/S35foxcar-modules`、`S98foxcar-net`、`S99foxcar`，
-`/etc/bluetooth/{main,input}.conf`，`/etc/default/foxcar`（已有则不覆盖），
+`/etc/bluetooth/{main,input}.conf`，`/etc/default/foxcar`（已有则不覆盖），`/etc/udev/rules.d/61-foxcar-udisk.rules`，
 覆盖层 `/mnt/cfg/dtbo/foxcar-pins.dts`，守护进程 `/usr/bin/foxcar`、网页 `/usr/share/foxcar/web/`、
 `/etc/foxcar.conf`（不存在时从样例生成），目录 `/opt/foxcar/data`、`/userdata/foxcar`。
 
@@ -198,6 +200,35 @@ adb shell '/etc/init.d/S99foxcar start; sleep 5; tail /var/log/foxcar.log; kill 
 都没问题后再重启（`adb shell reboot`，脚本不会自己重启），确认开机后：模块已加载（S35）、
 覆盖层已加载（S99luckfoxcustomoverlay）、WiFi 按预期进入客户端或热点（`/var/log/foxcar-net.log`）、
 foxcar 在运行（`/var/log/foxcar.log`）。
+
+## U 盘
+
+插着 U 盘时录制优先存到 U 盘，规则见 [docs/data-format.md](../docs/data-format.md)。硬件上有三个前提，缺一个就认不到 U 盘：
+
+1. **插在 USB-A 口，USB-C 不供电。** Ultra W 的 USB-A 和 USB-C 共用一个 USB 控制器，中间有切换芯片：USB-C 有电时接通 USB-C，没电时才接通 USB-A（[Luckfox wiki 的 USB 页](https://wiki.luckfox.com/Luckfox-Pico-Ultra/USB)）。所以车上要用排针 5V 供电（UBEC）。排针供电还没在板上确认，见 [docs/hardware.md](../docs/hardware.md)。
+2. **USB 切到主机模式。** 出厂是设备模式，给电脑提供 adb 和 USB 网卡。切换方法：在板上运行 `luckfox-config`，选 Advanced Options → USB → host，重启生效。用 `cat /sys/devices/platform/ff3e0000.usb2-phy/otg_mode` 查看，应显示 `host`。切过去以后 USB 线连电脑就没有 adb 了，要通过 WiFi 用 ssh 登录（或接串口）。切回来同样在 luckfox-config 里选 peripheral。
+3. **文件系统是 exFAT、FAT32 或 ext4。** 出厂系统没有 NTFS 驱动。推荐 exFAT：比 FAT32 快，Windows 和 Linux 都能直接读。
+
+装好后（install-stock.sh 的 scripts 和 config 两部分），插上 U 盘会自动挂到 `/mnt/udisk`，拔掉自动卸载，日志在 syslog（标签 `foxcar-udisk`）。手动挂到 `/mnt/udisk` 也会被用上。
+
+建议的顺序：先在设备模式下（有 adb）`--apply`，把车调通，确认排针供电和 WiFi 都没问题；再切主机模式，插 U 盘采数据。
+
+注意：
+
+- **拔 U 盘前先停止录制。** 录制中拔盘会停止录制，网页报错。已经写进去的帧和日志可用，那一段的 `meta.json` 不完整。
+- **关电前先停止录制。** 车是直接断电关机的，FAT/exFAT 没有日志。录 U 盘时守护进程每 5 秒落盘一次，断电最多丢最后几秒。
+- **挂载不能加 `flush`。** vfat 的 flush 选项让每关闭一个文件就等最多 100ms，板上实测每秒只能写 2–3 个文件，而录制每秒要写 20 个。
+- **FAT32/exFAT 上每 1800 帧（约 90 秒）分一段。** 原因和实测数据见 data-format.md。
+
+板上验证过（2026-12-19，用回环设备挂的 FAT32 和 exFAT 镜像代替 U 盘）：
+
+- `foxcar-udisk`：能挂 vfat 和 exfat；已经挂着一个盘时不重复挂；拔出时只卸载自己挂的；拒绝非法设备名。
+- 守护进程（仿真模式）录到 FAT32：
+  - 按 200 帧一段分段，没有丢帧，`continued_from` 正确，tar 下载完整。
+  - 录制中卸载：发出 `record_stopped`，守护进程继续运行，挂载点底下的目录没有被写入。
+  - 卸载后再录存到车上；重新挂上后录回 U 盘，编号连续。
+
+没验证：真 U 盘。udev 规则本身、USB-A 供电、主机模式切换都没测，因为切主机模式会断开 adb。
 
 ## 路线 B：自编完整镜像
 
@@ -294,3 +325,4 @@ S35foxcar-modules 每次加载前用 `/oem/usr/ko/foxcar/kernel.expect`（instal
 5. hostapd 在 AIC8800 上能起热点（hw_mode g、信道 6、802.11n），手机能弹出遥控页；热点模式下 `iw scan ap-force` 是否支持
 6. `connect` 后 wpa_supplicant 正常保存配置，重启后自动连回；`rkwifi_server` 被停掉后没有副作用
 7. S99foxcar 的启动等待时间是否合适（RkLunch.sh 后台部分实际要跑多久）
+8. 切到 USB 主机模式、排针供电后，USB-A 口上的 U 盘能被 udev 规则自动挂到 `/mnt/udisk`，拔出能自动卸载；真 U 盘上 20 帧/秒录制不丢帧

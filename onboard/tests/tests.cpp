@@ -18,6 +18,7 @@
 #include "input/gamepad.hpp"
 #include "net/crypto.hpp"
 #include "net/tar.hpp"
+#include "record/recorder.hpp"
 
 using namespace fc;
 
@@ -533,6 +534,107 @@ static void test_gamepad() {
     }
 }
 
+static void test_mounts() {
+    std::string t =
+        "/dev/root / ext4 rw,relatime 0 0\n"
+        "/dev/sda1 /mnt/udisk vfat rw,noatime,fmask=0022 0 0\n"
+        "/dev/sdb1 /mnt/my\\040disk exfat ro,noatime 0 0\n";
+    MountEntry m;
+    CHECK(find_mount(t, "/mnt/udisk", &m) && m.source == "/dev/sda1" && m.fstype == "vfat" && m.rw);
+    CHECK(find_mount(t, "/mnt/udisk/", &m) && m.target == "/mnt/udisk");
+    CHECK(!find_mount(t, "/mnt", &m));                // 父目录不是挂载点
+    CHECK(!find_mount(t, "/mnt/udisk/foxcar", &m));   // 子目录也不是
+    CHECK(find_mount(t, "/mnt/my disk", &m) && !m.rw && m.fstype == "exfat");
+    CHECK(find_mount(t + "tmpfs /mnt/udisk tmpfs ro 0 0\n", "/mnt/udisk", &m) && m.fstype == "tmpfs" && !m.rw);
+    CHECK(!find_mount("", "/mnt/udisk", &m));
+    CHECK(!find_mount("坏行\n/dev/sda1 /mnt/udisk\n", "/mnt/udisk", &m));
+}
+
+static void test_recorder_storage() {
+    char tmpl[] = "/tmp/foxcar-rec-XXXXXX";
+    std::string base = mkdtemp(tmpl);
+    std::string internal = base + "/data", usb = base + "/udisk";
+    mkdirs(internal);
+    mkdirs(usb);
+    std::string mounts = "/dev/root / ext4 rw 0 0\n";  // 先没插 U 盘：/mnt/udisk 只是个空目录
+    Recorder r(internal, usb, 16);
+    r.set_mounts_reader([&] { return mounts; });
+    std::vector<std::string> events;
+    r.set_event_handler([&](const std::string&, const std::string& code, const std::string&) { events.push_back(code); });
+    auto jpeg = std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{0xff, 0xd8, 0xff, 0xd9});
+    auto record = [&](int frames, Recorder::StartInfo* si, std::string* err) {
+        bool ok = r.start(nlohmann::ordered_json::object(), si, err);
+        for (int i = 0; ok && i < frames; i++) {
+            while (!r.add(jpeg, nlohmann::ordered_json{{"t_ns", i}})) usleep(1000);  // 队列满了等一下
+        }
+        r.stop();
+        return ok;
+    };
+    std::string date = local_date(), err;
+    Recorder::StartInfo a, b, c, d;
+
+    CHECK(!r.usb_status().mounted);
+    CHECK(r.choose_target().storage == "internal" && r.choose_target().note.empty());
+    CHECK(record(3, &a, &err));
+    CHECK(a.storage == "internal" && a.session == date + "_001" && a.path == internal + "/" + a.session);
+    CHECK(!is_dir(usb + "/foxcar"));  // 没挂载就绝不往挂载点里写
+
+    mounts += "/dev/sda1 " + usb + " vfat rw,noatime 0 0\n";
+    Recorder::UsbStatus u = r.usb_status();
+    CHECK(u.mounted && u.writable && u.fstype == "vfat" && u.root == usb + "/foxcar" && u.free_bytes > 0);
+    CHECK(record(5, &b, &err));
+    CHECK(b.storage == "usb" && b.session == date + "_002" && b.path == usb + "/foxcar/" + b.session && b.note.empty());
+    CHECK(file_exists(b.path + "/frames/000000004.jpg") && file_exists(b.path + "/log.jsonl"));
+    std::string text;
+    CHECK(read_file(b.path + "/meta.json", text) && nlohmann::json::parse(text)["frames"] == 5);
+
+    // 列表跨两个存储，按会话名排序；同一个名字两边都有时各列一条
+    mkdirs(internal + "/" + b.session + "/frames");
+    auto list = r.list();
+    CHECK(list.size() == 3 && list[0].id == a.session && list[0].storage == "internal");
+    CHECK(list[1].id == b.session && list[2].id == b.session && list[1].storage != list[2].storage);
+    CHECK(r.find_session(b.session) == b.path);  // 不指定时先找 U 盘
+    CHECK(r.find_session(b.session, "internal") == internal + "/" + b.session);
+    CHECK(r.find_session(a.session, "usb").empty());
+    CHECK(r.remove(b.session, "internal", &err) && is_dir(b.path));
+    CHECK(!r.remove(b.session, "nas", &err));
+    CHECK(!r.remove(a.session, "usb", &err) && err == "没有这个会话");
+
+    // U 盘上的会话搬走后再录，编号接着往后排，不会和搬到 PC 上的重名
+    CHECK(r.remove(b.session, "usb", &err) && !is_dir(b.path));
+    CHECK(record(1, &c, &err) && c.storage == "usb" && c.session == date + "_003");
+
+    // 只读挂载：录到车上，并说明原因
+    mounts = "/dev/root / ext4 rw 0 0\n/dev/sda1 " + usb + " vfat ro 0 0\n";
+    CHECK(record(1, &d, &err) && d.storage == "internal" && d.session == date + "_004");
+    CHECK(d.note.find("只读") != std::string::npos);
+    CHECK(r.list().size() == 3);  // 只读的 U 盘照样列出（_003）
+
+    // 拔掉：U 盘上的会话不再列出
+    mounts = "/dev/root / ext4 rw 0 0\n";
+    list = r.list();
+    CHECK(list.size() == 2 && list[0].storage == "internal" && list[1].storage == "internal");
+
+    // FAT 文件系统上满一段自动接着录下一个会话（exFAT 也分段，ext4 不分）
+    mounts = "/dev/root / ext4 rw 0 0\n/dev/sda1 " + usb + " exfat rw 0 0\n";
+    r.set_fat_max_frames(4);
+    events.clear();
+    Recorder::StartInfo e;
+    CHECK(record(10, &e, &err) && e.storage == "usb" && e.session == date + "_005");
+    std::string s6 = usb + "/foxcar/" + date + "_006", s7 = usb + "/foxcar/" + date + "_007";
+    CHECK(file_exists(e.path + "/frames/000000003.jpg") && !file_exists(e.path + "/frames/000000004.jpg"));
+    CHECK(file_exists(s6 + "/frames/000000003.jpg") && file_exists(s7 + "/frames/000000001.jpg"));
+    CHECK(read_file(s6 + "/meta.json", text));
+    nlohmann::json m6 = nlohmann::json::parse(text, nullptr, false);
+    CHECK(m6.is_object() && m6["frames"] == 4 && m6["continued_from"] == date + "_005" && m6["session"] == date + "_006");
+    CHECK(read_file(s7 + "/meta.json", text) && nlohmann::json::parse(text)["frames"] == 2);
+    CHECK(std::count(events.begin(), events.end(), "record_split") == 2 && r.session() == date + "_007");
+    mounts = "/dev/root / ext4 rw 0 0\n/dev/sda1 " + usb + " ext4 rw 0 0\n";
+    Recorder::StartInfo f;
+    CHECK(record(10, &f, &err) && f.storage == "usb" && r.session() == f.session && r.frames() == 10);
+    remove_tree(base);
+}
+
 int main() {
     test_crypto();
     test_config();
@@ -542,6 +644,8 @@ int main() {
     test_controller();
     test_skills();
     test_gamepad();
+    test_mounts();
+    test_recorder_storage();
     printf("%d 项检查，%d 项失败\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

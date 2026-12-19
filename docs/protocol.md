@@ -14,13 +14,13 @@
 | `GET /stream.mjpg` | MJPEG 视频流（`multipart/x-mixed-replace; boundary=frame`），可加 `?fps=N` 限速 |
 | `GET /snapshot.jpg` | 最新一帧 JPEG |
 | `GET /api/status` | `{"ok":true, ...}`，其余字段同 WebSocket 的 `telemetry` |
-| `GET /api/info` | 版本、git、`sim`、`car_id`、`uptime_s`、`hal`（硬件描述）、`camera`、`rss_mb`、`data_dir`、`free_mb` |
+| `GET /api/info` | 版本、git、`sim`、`car_id`、`uptime_s`、`hal`（硬件描述）、`camera`、`rss_mb`、`data_dir`、`free_mb`（车上存储剩余）、`usb`、`record_to`（见下） |
 | `GET /api/config` | `{"ok":true,"config":{"v_max":0.5,...}}`，只列可在线调整的参数 |
 | `POST /api/config` | 请求体是部分字段，例如 `{"v_max":0.4}`；成功返回同上。改了不能在线调整的参数返回 400。修改会存进 `runtime_conf`，重启后仍生效 |
 | `POST /api/cmd` | 请求体是一条 WebSocket 消息（见下文），返回 `{"ok":true,"reply":<回复或 null>}`。给不方便用 WebSocket 的脚本用 |
-| `GET /api/sessions` | `{"ok":true,"sessions":[{"id","frames","bytes","created","duration_s","active"}],"free_mb":N}` |
-| `GET /api/sessions/<id>.tar` | 下载整个会话（tar 流，不压缩） |
-| `DELETE /api/sessions/<id>` | `{"ok":true,"deleted":"<id>"}`；不存在返回 404，会话名不合法或正在录制返回 409 |
+| `GET /api/sessions` | `{"ok":true,"sessions":[{"id","storage","frames","bytes","created","duration_s","active"}],"free_mb":N,"usb":{...},"record_to":"usb","record_note":"..."}`，U 盘和车上的会话合在一起按会话名排序 |
+| `GET /api/sessions/<id>.tar[?storage=usb\|internal]` | 下载整个会话（tar 流，不压缩） |
+| `DELETE /api/sessions/<id>[?storage=usb\|internal]` | `{"ok":true,"deleted":"<id>"}`；不存在返回 404，会话名不合法或正在录制返回 409 |
 | `GET /api/model` | `{"ok":true,"loaded":bool,"path":"...","info":{...},"error":"..."}` |
 | `POST /api/model/reload` | 重新加载模型文件。自动模式下会先切回手动。成功 200，失败 500 |
 | `GET /api/wifi/status`、`GET /api/wifi/scan` | WiFi 状态、扫描结果 |
@@ -32,6 +32,7 @@
 | `POST /api/bt/remove` | `{"mac":"AA:BB:..."}` 删除配对 |
 
 - 错误统一返回 `{"ok":false,"error":"说明"}` 和 4xx/5xx 状态码；成功返回 `{"ok":true,...}`。
+- 录制存储（规则见 [data-format.md](data-format.md)）：`usb` 是 `{"dir":"/mnt/udisk","mounted":true,"writable":true,"fs":"vfat","free_mb":N}`，没插 U 盘时只有 `dir` 和 `"mounted":false`；`record_to` 是下一次录制会存到哪里，`usb` 或 `internal`；插着 U 盘却用不上时 `record_note` 说明原因。会话的 `storage` 是它所在的存储。下载和删除不带 `storage` 时先找 U 盘再找车上，同名会话两边都有时要带上。
 - 所有响应带 `Access-Control-Allow-Origin: *`，`OPTIONS` 预检返回 204。
 - WiFi 和蓝牙接口由守护进程调用板端脚本实现，见文末「板端脚本」。
 
@@ -72,14 +73,14 @@
  "v":0.21,"w":0.30,"v_l":0.18,"v_r":0.24,"enc_l":1520,"enc_r":1544,"pwm_l":0.31,"pwm_r":0.36,
  "odom":"encoder","pose":{"x":1.20,"y":0.35,"theta":0.52},
  "battery_v":11.8,"battery_low":false,"tof_mm":null,"stall":false,"blocked_gate":false,
- "recording":true,"rec_session":"2026-12-20_001","rec_frames":512,"rec_dropped":0,
+ "recording":true,"rec_session":"2026-12-20_001","rec_frames":512,"rec_dropped":0,"rec_storage":"usb",
  "cam_fps":20.0,"stream_age_ms":40,"nn_fps":19.8,"nn_ms":0.9,
  "nn":{"steer":0.10,"throttle":0.30,"blocked":0.02},
  "gamepad":{"connected":true,"name":"Xbox Wireless Controller"},
  "skill":{"id":"s-17","name":"drive_for","state":"running","progress":0.4},
  "clients":2,"cpu":0.43,"mem_free_mb":61,"temp_c":45.2,"sim":false}
 {"type":"ack","of":"mode","ok":false,"error":"没有摄像头，不能进入自动驾驶模式"}
-{"type":"ack","of":"record","ok":true,"session":"2026-12-20_001"}
+{"type":"ack","of":"record","ok":true,"session":"2026-12-20_001","storage":"usb"}
 {"type":"event","level":"warn","code":"stall","msg":"两轮堵转，已停车"}
 {"type":"skill_result","id":"s-17","name":"drive_for","state":"succeeded",
  "detail":{"traveled_m":0.496,"turned_deg":0.0,"elapsed_s":2.02,"odometry":"encoder"}}
@@ -92,7 +93,7 @@
 - `blocked_gate`：`auto` 模式下因为模型判断前方受阻而禁止前进（见「仲裁与安全」）。
 - `tof_mm`：预留给测距模块，目前没有驱动，恒为 `null`。
 - `ack`：`mode` 和 `record` 消息的回复。
-- `event` 的 `level`：`info`、`warn`、`error`。`code` 有：`mode`、`estop`、`estop_clear`、`watchdog`、`takeover`、`takeover_end`、`stall`、`stall_cleared`、`battery_low`、`battery_cutoff`、`record_start`、`record_stop`、`record_stopped`（空间不足等原因自动停止）、`gamepad`、`gamepad_lost`、`supervisor_lost`、`blocked`、`blocked_clear`、`blocked_timeout`、`blocked_untrained`、`camera`、`model`。
+- `event` 的 `level`：`info`、`warn`、`error`。`code` 有：`mode`、`estop`、`estop_clear`、`watchdog`、`takeover`、`takeover_end`、`stall`、`stall_cleared`、`battery_low`、`battery_cutoff`、`record_start`、`record_stop`、`record_stopped`（空间不足、U 盘被拔出等原因自动停止，error）、`record_storage`（插着 U 盘却用不上，这次存车上，warn）、`record_split`（U 盘上一段满了，接着录下一个会话，info；网页只记日志不弹提示）、`gamepad`、`gamepad_lost`、`supervisor_lost`、`blocked`、`blocked_clear`、`blocked_timeout`、`blocked_untrained`、`camera`、`model`。
 - `error`：消息不是合法 JSON，或 `type` 未知。
 
 ## 模式

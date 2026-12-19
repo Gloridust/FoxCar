@@ -111,7 +111,7 @@ def main() -> int:
     proc = subprocess.Popen(
         [str(BIN), "--sim", "--port", str(port), "--set", f"data_dir={data_dir}",
          "--set", f"runtime_conf={data_dir}/runtime.conf", "--set", f"portal_port={portal}",
-         "--set", f"web_root={ROOT / 'web'}"],
+         "--set", f"web_root={ROOT / 'web'}", "--set", f"record_usb_dir={data_dir}/udisk"],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     log_lines: list[str] = []
     threading.Thread(target=lambda: [log_lines.append(l) for l in proc.stdout], daemon=True).start()
@@ -131,6 +131,7 @@ def main() -> int:
         except subprocess.TimeoutExpired:
             proc.kill()
     check("进程正常退出", proc.returncode == 0, f"退出码 {proc.returncode}")
+    usb_scenario(log_lines)
     failed = [r for r in results if not r[1]]
     print(f"\n共 {len(results)} 项，失败 {len(failed)} 项")
     if failed:
@@ -228,12 +229,18 @@ def run_tests(car: FoxCar, port: int, portal: int, data_dir: Path) -> None:
     ack = obs.recv_type("ack", where=lambda m: m.get("of") == "record")
     sid = ack.get("session")
     check("开始录制", ack.get("ok") is True and bool(sid), f"session={sid}")
+    check("没插 U 盘时录到车上", ack.get("storage") == "internal" and (data_dir / sid).is_dir(), json.dumps(ack))
+    tl = wait_telemetry(obs, lambda t: t.get("recording") is True)
+    check("遥测里的录制存储", tl is not None and tl.get("rec_storage") == "internal", json.dumps(tl and tl.get("rec_storage")))
     time.sleep(2.0)
     obs.send({"type": "record", "on": False})
     obs.recv_type("ack", where=lambda m: m.get("of") == "record")
     sessions = car.sessions()
     s = next((x for x in sessions if x["id"] == sid), None)
     check("会话列表", s is not None and not s["active"] and 30 <= s["frames"] <= 50, json.dumps(s))
+    sl = car.get("/api/sessions")
+    check("会话列表带存储位置", s is not None and s.get("storage") == "internal" and sl.get("record_to") == "internal"
+          and sl.get("usb", {}).get("mounted") is False and not (data_dir / "udisk").exists(), json.dumps(sl.get("usb")))
     out = data_dir / "download"
     path = car.download_session(sid, out)
     meta = json.loads((path / "meta.json").read_text())
@@ -370,6 +377,80 @@ def run_tests(car: FoxCar, port: int, portal: int, data_dir: Path) -> None:
     st = car.status()
     check("网页和手柄全断开 1.5 秒后退出自动模式", st["mode"] == "manual" and abs(st["cmd_v"]) < 0.05,
           f"mode={st['mode']} cmd_v={st['cmd_v']}")
+
+
+def usb_scenario(log_lines: list[str]) -> None:
+    """U 盘：在用户命名空间里把 tmpfs 挂到 record_usb_dir，守护进程看到的是真的挂载点。"""
+    probe = subprocess.run(["unshare", "-Urm", "true"], capture_output=True)
+    if probe.returncode != 0:
+        print("跳过  U 盘场景（这台机器不能 unshare -Urm）", flush=True)
+        return
+    port, portal = free_port(), free_port()
+    data_dir = Path(tempfile.mkdtemp(prefix="foxcar-e2e-usb-"))
+    usb = data_dir / "udisk"
+    usb.mkdir()
+    # tmpfs 的大小只是上限，不占内存；要大于 U 盘的最低剩余空间（128MB）
+    proc = subprocess.Popen(
+        ["unshare", "-Urm", "sh", "-c", 'mount -t tmpfs -o size=512m none "$0" && exec "$@"', str(usb),
+         str(BIN), "--sim", "--port", str(port), "--set", f"data_dir={data_dir}/data",
+         "--set", f"runtime_conf={data_dir}/runtime.conf", "--set", f"portal_port={portal}",
+         "--set", f"record_usb_dir={usb}"],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    threading.Thread(target=lambda: [log_lines.append(l) for l in proc.stdout], daemon=True).start()
+    car = FoxCar("127.0.0.1", port)
+    try:
+        for _ in range(50):
+            try:
+                car.status()
+                break
+            except (OSError, FoxCarError):
+                time.sleep(0.1)
+        info = car.info()
+        u = info.get("usb", {})
+        check("U 盘：识别挂载点", u.get("mounted") is True and u.get("writable") is True and u.get("fs") == "tmpfs"
+              and info.get("record_to") == "usb", json.dumps(u))
+        with car.ws() as obs:
+            obs.send({"type": "hello", "client": "e2e-usb", "proto": 1})
+            obs.recv_type("hello")
+            obs.send({"type": "record", "on": True})
+            ack = obs.recv_type("ack", where=lambda m: m.get("of") == "record")
+            ev = wait_event(obs, "record_start")
+            tl = wait_telemetry(obs, lambda t: t.get("recording") is True)
+            time.sleep(1.0)
+            obs.send({"type": "record", "on": False})
+            obs.recv_type("ack", where=lambda m: m.get("of") == "record")
+            sid = ack.get("session")
+            check("U 盘：录到 U 盘", ack.get("storage") == "usb" and tl is not None and tl.get("rec_storage") == "usb"
+                  and ev is not None and "U 盘" in ev.get("msg", ""), json.dumps(ack))
+            sid2 = record_session(car, obs, lambda: time.sleep(0.5))
+        # 文件写在命名空间里的 tmpfs 上；外面看到的挂载点目录必须是空的（没写进底下的目录）
+        check("U 盘：没写进挂载点底下的目录", not any(usb.iterdir()) and not (data_dir / "data" / sid).exists())
+        check("U 盘：编号跨会话连续", bool(sid) and bool(sid2) and int(sid2[-3:]) == int(sid[-3:]) + 1
+              and (data_dir / "data" / ".last_session").read_text().strip() == sid2, f"{sid} {sid2}")
+        lst = car.get("/api/sessions")
+        s = next((x for x in lst["sessions"] if x["id"] == sid), None)
+        check("U 盘：会话列表", s is not None and s.get("storage") == "usb" and s.get("frames", 0) >= 10
+              and lst.get("record_to") == "usb", json.dumps(s))
+        path = car.download_session(sid, data_dir / "download", storage="usb")
+        rows = (path / "log.jsonl").read_text().splitlines()
+        meta = json.loads((path / "meta.json").read_text())
+        check("U 盘：下载", len(rows) == meta.get("frames") == len(list((path / "frames").glob("*.jpg"))) > 0,
+              f"{len(rows)} 行，meta.frames={meta.get('frames')}")
+        try:
+            car.delete_session(sid, storage="internal")
+            wrong = True
+        except FoxCarError:
+            wrong = False
+        car.delete_session(sid, storage="usb")
+        left = [x["id"] for x in car.sessions()]
+        check("U 盘：按存储删除", not wrong and sid not in left and sid2 in left, json.dumps(left))
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    check("U 盘：进程正常退出", proc.returncode == 0, f"退出码 {proc.returncode}")
 
 
 def record_session(car: FoxCar, obs, seconds_fn) -> str:

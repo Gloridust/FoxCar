@@ -19,10 +19,11 @@
 # 安装内容：
 #   modules  firmware/prebuilt/5.10.160/*.ko、kernel.expect -> /oem/usr/ko/foxcar/（S35foxcar-modules 开机核对内核后加载）
 #   bluez    firmware/prebuilt/bluez-5.65/        -> /usr/libexec/bluetooth/bluetoothd（原文件备份为 bluetoothd.stock）、/usr/bin/btmon
-#   scripts  overlay/usr/bin/foxcar-wifi、foxcar-bt -> /usr/bin/
+#   scripts  overlay/usr/bin/foxcar-wifi、foxcar-bt、foxcar-udisk -> /usr/bin/
 #   init     overlay/etc/init.d/S35foxcar-modules、S98foxcar-net、S99foxcar -> /etc/init.d/
 #   config   overlay/etc/bluetooth/{main,input}.conf -> /etc/bluetooth/（已有的备份为 .orig）；
-#            overlay/etc/default/foxcar -> /etc/default/foxcar（已存在则不覆盖）
+#            overlay/etc/default/foxcar -> /etc/default/foxcar（已存在则不覆盖）；
+#            overlay/etc/udev/rules.d/61-foxcar-udisk.rules -> /etc/udev/rules.d/（U 盘自动挂到 /mnt/udisk）
 #   dtbo     dts/foxcar-pins.dts -> /mnt/cfg/dtbo/（开机由 S99luckfoxcustomoverlay 编译加载）
 #   daemon   onboard/build/dist/（先在 onboard/ 执行 make dist）：bin/foxcar、bin/foxcar-bench -> /usr/bin/，
 #            web/ -> /usr/share/foxcar/web/，foxcar.conf.example -> /etc/（/etc/foxcar.conf 不存在时用它生成）
@@ -353,10 +354,10 @@ fi
 
 if want scripts; then
 	step "板端脚本 -> /usr/bin"
-	for f in foxcar-wifi foxcar-bt; do
+	for f in foxcar-wifi foxcar-bt foxcar-udisk; do
 		push "$FW_DIR/overlay/usr/bin/$f" "/usr/bin/$f"
 	done
-	bsh "chmod 755 /usr/bin/foxcar-wifi /usr/bin/foxcar-bt"
+	bsh "chmod 755 /usr/bin/foxcar-wifi /usr/bin/foxcar-bt /usr/bin/foxcar-udisk"
 fi
 
 if want init; then
@@ -376,6 +377,9 @@ if want config; then
 	done
 	push "$FW_DIR/overlay/etc/default/foxcar" /tmp/foxcar.default
 	bsh "[ -f /etc/default/foxcar ] || cp /tmp/foxcar.default /etc/default/foxcar; rm -f /tmp/foxcar.default"
+	bsh "mkdir -p /etc/udev/rules.d /mnt/udisk"
+	push "$FW_DIR/overlay/etc/udev/rules.d/61-foxcar-udisk.rules" /etc/udev/rules.d/61-foxcar-udisk.rules
+	bsh "udevadm control --reload-rules 2>/dev/null || true"
 fi
 
 if want dtbo; then
