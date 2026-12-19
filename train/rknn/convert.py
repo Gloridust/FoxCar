@@ -35,6 +35,17 @@ NPU_HZ = 420e6  # rv1106.dtsi 里 ACLK_RKNN 的 assigned-clock-rates（Luckfox S
 
 
 @contextlib.contextmanager
+def chdir(path: Path):
+    """临时切换当前目录（容器里是 Python 3.10，没有 contextlib.chdir）。"""
+    prev = os.getcwd()
+    os.chdir(path)
+    try:
+        yield
+    finally:
+        os.chdir(prev)
+
+
+@contextlib.contextmanager
 def capture_fds(path: Path):
     """toolkit 的编译器日志是 C 库直接写 fd 1/2 的，verbose_file 收不到，所以在 fd 层面重定向。"""
     sys.stdout.flush()
@@ -153,9 +164,13 @@ def main():
     # 2-3. 转换
     log_path = out_dir / f"{name}.build.log"
     log_path.write_text("")
+    rknn_path = out_dir / f"{name}.rknn"
+    # 工具链会把 check0_base_optimize.onnx 等调试文件写到当前目录（按文档的 docker 命令就是仓库根目录）：
+    # 转换期间切到这次转换的工作目录，所以先把要用的路径都转成绝对路径
+    abs_onnx, abs_dataset, abs_rknn = onnx_path.resolve(), (work / "dataset.txt").resolve(), rknn_path.resolve()
     rknn = RKNN(verbose=True)
     t0 = time.time()
-    with capture_fds(log_path):
+    with capture_fds(log_path), chdir(work):
         mean, std = [[0, 0, 0]], [[255, 255, 255]]
         if aux_enabled:
             mean.append([0, 0, 0, 0])
@@ -163,12 +178,11 @@ def main():
         rknn.config(mean_values=mean, std_values=std, target_platform=args.target,
                     quantized_dtype="asymmetric_quantized-8", quantized_algorithm=args.quant_algo,
                     optimization_level=3)
-        ret = rknn.load_onnx(model=str(onnx_path))
+        ret = rknn.load_onnx(model=str(abs_onnx))
         assert ret == 0, "load_onnx failed"
-        ret = rknn.build(do_quantization=True, dataset=str(work / "dataset.txt"))
+        ret = rknn.build(do_quantization=True, dataset=str(abs_dataset))
         assert ret == 0, f"build failed, see {log_path}"
-        rknn_path = out_dir / f"{name}.rknn"
-        ret = rknn.export_rknn(str(rknn_path))
+        ret = rknn.export_rknn(str(abs_rknn))
         assert ret == 0, "export_rknn failed"
         ret = rknn.init_runtime()  # 不给 target 就是 PC 上的模拟器
         assert ret == 0, "init_runtime (simulator) failed"
