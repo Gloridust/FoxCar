@@ -534,6 +534,36 @@ static void test_gamepad() {
     }
 }
 
+static void test_clock() {
+    const int64_t t2021 = 1609502400;            // 2021-01-01 12:00 UTC，板子掉电后的时间
+    const double phone = 1797636600000.0;        // 2026-12-19
+    CHECK(clock_should_set(t2021, phone));
+    CHECK(!clock_should_set(1797636000, phone));          // 系统时间已经是 2026 年（联网对过时）：不动
+    CHECK(!clock_should_set(t2021, 1500000000000.0));     // 手机时间不像话（2017 年）
+    CHECK(!clock_should_set(t2021, 5e12));                // 2128 年
+    CHECK(!clock_should_set(t2021, NAN));
+    CHECK(!clock_should_set(1735689500, 1735689550000.0));  // 只差几十秒：不值得跳
+    CHECK(!clock_should_set(1735600000, 1735500000000.0));  // 手机比车早：只往后调，不往回拨
+
+    int saved = utc_offset_min();
+    set_utc_offset_min(480);
+    std::string w = wall_iso8601();
+    CHECK(w.size() == 25 && w.substr(19) == "+08:00" && w.substr(0, 10) == local_date());
+    auto utc8_date = [] {
+        time_t t = time(nullptr) + 8 * 3600;
+        struct tm g {};
+        gmtime_r(&t, &g);
+        char d[16];
+        strftime(d, sizeof(d), "%Y-%m-%d", &g);
+        return std::string(d);
+    };
+    std::string before = utc8_date(), ld = local_date(), after = utc8_date();  // 前后各取一次，防止正好跨天
+    CHECK(ld == before || ld == after);
+    set_utc_offset_min(-330);
+    CHECK(wall_iso8601().substr(19) == "-05:30");
+    set_utc_offset_min(saved);
+}
+
 static void test_mounts() {
     std::string t =
         "/dev/root / ext4 rw,relatime 0 0\n"
@@ -666,6 +696,7 @@ int main() {
     test_controller();
     test_skills();
     test_gamepad();
+    test_clock();
     test_mounts();
     test_recorder_storage();
     printf("%d 项检查，%d 项失败\n", g_checks, g_failed);

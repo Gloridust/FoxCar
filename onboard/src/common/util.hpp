@@ -15,6 +15,14 @@ inline double ns_to_s(int64_t ns) { return static_cast<double>(ns) * 1e-9; }
 std::string wall_iso8601();
 // 本地日期，例如 2026-12-20。
 std::string local_date();
+// 本地时间按这个 UTC 偏移（分钟，东正西负）算。板子的系统时区是 UTC，手机网页连上时告诉车它的时区，
+// 这样会话名里的日期和用户的日历一致。没设过（kNoUtcOffset）就用系统时区。
+const int kNoUtcOffset = -100000;
+void set_utc_offset_min(int minutes);
+int utc_offset_min();
+// 客户端（手机）的时间能不能拿来校准系统时钟：系统时间早于 2025 年（板子掉电后时钟回到 2021 年），
+// 客户端时间在 2025–2100 年之间并且比系统时间晚 1 分钟以上。只往后调：往回拨会让等待中的定时器卡住
+bool clock_should_set(int64_t now_s, double client_ms);
 
 std::string trim(const std::string& s);
 std::vector<std::string> split(const std::string& s, char sep);

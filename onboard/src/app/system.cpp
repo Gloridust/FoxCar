@@ -1,5 +1,11 @@
 #include "app/system.hpp"
 
+#include <linux/rtc.h>
+#include <sys/ioctl.h>
+#include <sys/time.h>
+
+#include <ctime>
+
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
@@ -108,6 +114,35 @@ double process_rss_mb() {
         if (sscanf(line.c_str(), "VmRSS: %lu kB", &kb) == 1) return kb / 1024.0;
     }
     return 0;
+}
+
+bool set_system_clock(double unix_ms, bool* rtc_ok, std::string* err) {
+    if (rtc_ok) *rtc_ok = false;
+    timeval tv{};
+    tv.tv_sec = static_cast<time_t>(unix_ms / 1000);
+    tv.tv_usec = static_cast<suseconds_t>((unix_ms - static_cast<double>(tv.tv_sec) * 1000) * 1000);
+    if (settimeofday(&tv, nullptr) != 0) {
+        if (err) *err = std::string("settimeofday：") + strerror(errno);
+        return false;
+    }
+    int fd = open("/dev/rtc0", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return true;
+    struct tm t {};
+    time_t sec = tv.tv_sec;
+    gmtime_r(&sec, &t);
+    rtc_time rt{};
+    rt.tm_sec = t.tm_sec;
+    rt.tm_min = t.tm_min;
+    rt.tm_hour = t.tm_hour;
+    rt.tm_mday = t.tm_mday;
+    rt.tm_mon = t.tm_mon;
+    rt.tm_year = t.tm_year;
+    rt.tm_wday = t.tm_wday;
+    rt.tm_yday = t.tm_yday;
+    rt.tm_isdst = 0;
+    if (rtc_ok) *rtc_ok = ioctl(fd, RTC_SET_TIME, &rt) == 0;
+    close(fd);
+    return true;
 }
 
 }  // namespace fc

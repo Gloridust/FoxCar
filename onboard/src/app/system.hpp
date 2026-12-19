@@ -29,4 +29,8 @@ private:
 // 进程自身占用的内存（MB，VmRSS）
 double process_rss_mb();
 
+// 把系统时钟设成 unix_ms，并写进硬件时钟 /dev/rtc0（按 UTC，内核开机时按 UTC 读回）。
+// 设系统时钟失败返回 false；只是 RTC 写不进去时 rtc_ok 为 false
+bool set_system_clock(double unix_ms, bool* rtc_ok, std::string* err);
+
 }  // namespace fc

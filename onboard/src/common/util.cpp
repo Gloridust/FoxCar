@@ -6,7 +6,9 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <cmath>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -22,13 +24,38 @@ int64_t mono_ns() {
     return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
 }
 
-std::string wall_iso8601() {
+namespace {
+std::atomic<int> g_utc_offset_min{kNoUtcOffset};
+
+// 按设定的 UTC 偏移（没有就按系统时区）把当前时间拆成年月日时分秒，返回偏移秒数
+long local_now(struct tm* lt) {
     time_t now = time(nullptr);
+    int off = g_utc_offset_min.load();
+    if (off != kNoUtcOffset) {
+        time_t t = now + static_cast<time_t>(off) * 60;
+        gmtime_r(&t, lt);
+        return off * 60L;
+    }
+    localtime_r(&now, lt);
+    return lt->tm_gmtoff;
+}
+}  // namespace
+
+void set_utc_offset_min(int minutes) { g_utc_offset_min = minutes; }
+int utc_offset_min() { return g_utc_offset_min.load(); }
+
+bool clock_should_set(int64_t now_s, double client_ms) {
+    const double k2025 = 1735689600, k2100 = 4102444800;
+    if (!std::isfinite(client_ms)) return false;
+    double c = client_ms / 1000;
+    return now_s < k2025 && c >= k2025 && c < k2100 && c > now_s + 60;
+}
+
+std::string wall_iso8601() {
     struct tm lt {};
-    localtime_r(&now, &lt);
+    long off = local_now(&lt);
     char buf[64];
     strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%S", &lt);
-    long off = lt.tm_gmtoff;
     char sign = off < 0 ? '-' : '+';
     if (off < 0) off = -off;
     char tz[32];
@@ -37,9 +64,8 @@ std::string wall_iso8601() {
 }
 
 std::string local_date() {
-    time_t now = time(nullptr);
     struct tm lt {};
-    localtime_r(&now, &lt);
+    local_now(&lt);
     char buf[32];
     strftime(buf, sizeof(buf), "%Y-%m-%d", &lt);
     return buf;

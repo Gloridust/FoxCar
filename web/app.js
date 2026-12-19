@@ -115,8 +115,8 @@
         this.lastRx = now();
         this.state = 'up';
         this.ups++;
-        // time_ms 不在 protocol.md 里：板子没有电池时钟，onboard 用它在开机后校准系统时间（会话名里有日期）
-        this.send({ type: 'hello', client: 'web', proto: PROTO, time_ms: Date.now() });
+        // 板子掉电后时钟回到 2021 年、时区是 UTC：用手机的时间和时区校准（会话名里有日期），见 protocol.md
+        this.send({ type: 'hello', client: 'web', proto: PROTO, time_ms: Date.now(), tz_offset_min: -new Date().getTimezoneOffset() });
         this.ping();
         if (this.ups > 1) { Video.restart(); toast('已重新连接到车'); }
         renderLink();

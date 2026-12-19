@@ -32,6 +32,7 @@
 | `POST /api/bt/remove` | `{"mac":"AA:BB:..."}` 删除配对 |
 
 - 错误统一返回 `{"ok":false,"error":"说明"}` 和 4xx/5xx 状态码；成功返回 `{"ok":true,...}`。
+- `/api/info` 还有 `wall`（车上的当前时间，带时区偏移）和 `utc_offset_min`（客户端告诉车的时区，没收到过是 null），见 `hello`。
 - 录制存储（规则见 [data-format.md](data-format.md)）：`usb` 是 `{"dir":"/mnt/udisk","mounted":true,"writable":true,"fs":"vfat","free_mb":N}`，没插 U 盘时只有 `dir` 和 `"mounted":false`；`record_to` 是下一次录制会存到哪里，`usb` 或 `internal`；插着 U 盘却用不上时 `record_note` 说明原因。会话的 `storage` 是它所在的存储。下载和删除不带 `storage` 时先找 U 盘再找车上，同名会话两边都有时要带上。
 - 所有响应带 `Access-Control-Allow-Origin: *`，`OPTIONS` 预检返回 204。
 - WiFi 和蓝牙接口由守护进程调用板端脚本实现，见文末「板端脚本」。
@@ -45,7 +46,7 @@
 ### 客户端发给车
 
 ```json
-{"type":"hello","client":"web","proto":1,"time_ms":1797636600000}
+{"type":"hello","client":"web","proto":1,"time_ms":1797636600000,"tz_offset_min":480}
 {"type":"drive","steer":0.12,"throttle":0.35,"raw":{"lx":-0.12,"ly":0.0,"rx":0.0,"ry":0.0,"lt":0.0,"rt":0.35}}
 {"type":"mode","mode":"manual"}
 {"type":"estop"}
@@ -56,7 +57,9 @@
 {"type":"ping","t":1234}
 ```
 
-- `hello`：`client` 是客户端名字，会出现在日志和事件里。`time_ms` 可选：板子没有电池时钟，开机后系统时间可能停在很早的日期，系统时间早于 2025 年时，车会用这个值校准时钟。
+- `hello`：`client` 是客户端名字，会出现在日志和事件里。手机网页还带上手机的时间和时区，用来校准车上的时钟（会话名里的日期、`meta.json` 里的时间都靠它）：
+  - `time_ms`（unix 毫秒）：板子掉电后时钟回到 2021-01-01（实测）。系统时间早于 2025 年、`time_ms` 在 2025–2100 年之间并且晚 1 分钟以上时，车把系统时钟设成它，并写进硬件时钟 `/dev/rtc0`，然后发 `clock` 事件。只往后调，不往回拨：往回拨会让等待中的定时器卡住（板上工具链是 GCC 8，条件变量按墙上时间等待）。已经联网对过时（2025 年以后）就不动。仿真模式不动 PC 的时钟。
+  - `tz_offset_min`（东正西负，北京时间是 480）：板子的系统时区是 UTC，车按这个偏移算本地日期和时间，并保存在 `runtime_conf` 同目录的 `utc_offset_min` 文件里，重启后接着用。没收到过就用系统时区（UTC）。
 - `drive`：人工驾驶指令。网页摇杆或浏览器手柄按 20Hz 持续发送，松手也要继续发零值。
 - `raw` 可选，是原始轴值，原样写进录制数据。约定和车载手柄一致：`lx`、`rx` 向右为正，`ly`、`ry` 向上为正，扳机 `lt`、`rt` ∈ [0, 1]。所以向左打方向时 `lx` 为负、`steer` 为正（`steer = −lx`）。
 - `mode`：`manual`、`auto`、`auto_steer`、`agent` 之一，含义见下节。没有模型或没有摄像头时不能进 `auto`、`auto_steer`。
@@ -93,7 +96,7 @@
 - `blocked_gate`：`auto` 模式下因为模型判断前方受阻而禁止前进（见「仲裁与安全」）。
 - `tof_mm`：预留给测距模块，目前没有驱动，恒为 `null`。
 - `ack`：`mode` 和 `record` 消息的回复。
-- `event` 的 `level`：`info`、`warn`、`error`。`code` 有：`mode`、`estop`、`estop_clear`、`watchdog`、`takeover`、`takeover_end`、`stall`、`stall_cleared`、`battery_low`、`battery_cutoff`、`record_start`、`record_stop`（停止后剩下的帧写完、落盘才发；在这之前遥测的 `recording` 仍是 true，这时再开始录制会被拒绝）、`record_stopped`（空间不足、U 盘被拔出等原因自动停止，error）、`record_storage`（插着 U 盘却用不上，这次存车上，warn）、`record_split`（U 盘上一段满了，接着录下一个会话，info；网页只记日志不弹提示）、`gamepad`、`gamepad_lost`、`supervisor_lost`、`blocked`、`blocked_clear`、`blocked_timeout`、`blocked_untrained`、`camera`、`model`。
+- `event` 的 `level`：`info`、`warn`、`error`。`code` 有：`mode`、`estop`、`estop_clear`、`watchdog`、`takeover`、`takeover_end`、`stall`、`stall_cleared`、`battery_low`、`battery_cutoff`、`record_start`、`record_stop`（停止后剩下的帧写完、落盘才发；在这之前遥测的 `recording` 仍是 true，这时再开始录制会被拒绝）、`record_stopped`（空间不足、U 盘被拔出等原因自动停止，error）、`record_storage`（插着 U 盘却用不上，这次存车上，warn）、`record_split`（U 盘上一段满了，接着录下一个会话，info；网页只记日志不弹提示）、`gamepad`、`gamepad_lost`、`supervisor_lost`、`blocked`、`blocked_clear`、`blocked_timeout`、`blocked_untrained`、`camera`、`model`、`clock`（按手机时间校准了车上时钟，info）。
 - `error`：消息不是合法 JSON，或 `type` 未知。
 
 ## 模式

@@ -2,7 +2,6 @@
 
 #include <pthread.h>
 #include <sched.h>
-#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -129,6 +128,7 @@ bool App::start(std::string* err) {
         }
     }
     ctrl_.reload_params();
+    load_utc_offset();
     mkdirs(cfg_.get("data_dir"));
 
     // 硬件
@@ -681,12 +681,7 @@ json App::handle_message(const json& msg, const std::string& client) {
         return r;
     }
     if (type == "hello") {
-        // 板子没有电池时钟，开机后可能是很早的日期；手机网页连上时用它的时间校准
-        if (!sim_ && msg.contains("time_ms") && msg["time_ms"].is_number() && time(nullptr) < 1735689600) {
-            double ms = msg["time_ms"].get<double>();
-            timeval tv{static_cast<time_t>(ms / 1000), static_cast<suseconds_t>(std::fmod(ms, 1000.0) * 1000)};
-            if (settimeofday(&tv, nullptr) == 0) LOGI("已按客户端时间校准系统时钟");
-        }
+        sync_clock(msg, client);
         ControlParams p = ctrl_.params();
         bool model_loaded;
         {
@@ -829,6 +824,48 @@ void App::serve_mjpeg(const HttpRequest& req, HttpConn& conn) {
     }
 }
 
+// 板子掉电后时钟回到 2021 年，系统时区是 UTC。手机网页连上时（hello）用手机的时间和时区校准：
+// 会话名里的日期、meta.json 里的时间都靠它
+std::string App::utc_offset_path() const {
+    std::string rt = cfg_.get("runtime_conf");
+    auto slash = rt.rfind('/');
+    return slash == std::string::npos ? std::string() : rt.substr(0, slash) + "/utc_offset_min";
+}
+
+void App::load_utc_offset() {
+    std::string path = utc_offset_path(), text;
+    if (path.empty() || !read_file(path, text)) return;
+    char* end = nullptr;
+    long m = strtol(text.c_str(), &end, 10);
+    if (end != text.c_str() && m >= -14 * 60 && m <= 14 * 60) set_utc_offset_min(static_cast<int>(m));
+}
+
+void App::sync_clock(const json& msg, const std::string& client) {
+    if (msg.contains("tz_offset_min") && msg["tz_offset_min"].is_number_integer()) {
+        int64_t m = msg["tz_offset_min"].get<int64_t>();
+        if (m >= -14 * 60 && m <= 14 * 60 && m != utc_offset_min()) {
+            set_utc_offset_min(static_cast<int>(m));
+            std::string path = utc_offset_path();
+            if (!path.empty() && !write_file_atomic(path, std::to_string(m) + "\n")) LOGW("无法保存 %s", path.c_str());
+            LOGI("时区按 %s 设为 UTC%+lld 分钟", client.c_str(), static_cast<long long>(m));
+        }
+    }
+    // 仿真模式在 PC 上跑，不动 PC 的时钟
+    if (sim_ || !msg.contains("time_ms") || !msg["time_ms"].is_number()) return;
+    double ms = msg["time_ms"].get<double>();
+    if (!clock_should_set(time(nullptr), ms)) return;
+    bool rtc_ok = false;
+    std::string e;
+    if (!set_system_clock(ms, &rtc_ok, &e)) {
+        emit_event("warn", "clock", "校准车上时钟失败：" + e);
+        return;
+    }
+    std::string who = client.substr(0, client.find('@'));  // client 是「名字@地址」
+    emit_event("info", "clock",
+               "已按 " + who + " 的时间校准车上时钟：" + wall_iso8601().substr(0, 16).replace(10, 1, " ") +
+                   (rtc_ok ? "" : "（硬件时钟没写进去，重启后要再校准）"));
+}
+
 json App::usb_json() const {
     Recorder::UsbStatus u = recorder_.usb_status();
     json j = {{"dir", u.dir}, {"mounted", u.mounted}};
@@ -898,7 +935,9 @@ void App::setup_routes() {
                     {"data_dir", cfg_.get("data_dir")},
                     {"free_mb", recorder_.free_bytes() >> 20},
                     {"usb", usb_json()},
-                    {"record_to", recorder_.choose_target().storage}});
+                    {"record_to", recorder_.choose_target().storage},
+                    {"wall", wall_iso8601()},
+                    {"utc_offset_min", utc_offset_min() == kNoUtcOffset ? json(nullptr) : json(utc_offset_min())}});
     });
     http_.route("GET", "/api/config", [this, ok_json](const HttpRequest&, HttpConn& c) {
         ok_json(c, {{"config", config_json()}});

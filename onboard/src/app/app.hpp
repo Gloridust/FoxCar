@@ -61,6 +61,9 @@ private:
     void serve_mjpeg(const HttpRequest& req, HttpConn& conn);
     void serve_tar(const std::string& id, const std::string& storage, HttpConn& conn);
     nlohmann::json usb_json() const;
+    void sync_clock(const nlohmann::json& msg, const std::string& client);
+    void load_utc_offset();
+    std::string utc_offset_path() const;
 
     Config& cfg_;
     bool sim_;

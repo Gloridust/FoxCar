@@ -142,9 +142,14 @@ def main() -> int:
 def run_tests(car: FoxCar, port: int, portal: int, data_dir: Path) -> None:
     # 1. 握手
     with car.ws() as ws:
-        ws.send({"type": "hello", "client": "e2e", "proto": 1})
+        # 网页的 hello 带手机时间和时区。仿真模式不动 PC 的时钟，时区照样生效：用一个少见的 +05:45 好区分
+        ws.send({"type": "hello", "client": "e2e", "proto": 1, "time_ms": int(time.time() * 1000), "tz_offset_min": 345})
         hello = ws.recv_type("hello")
         check("hello", hello.get("proto") == 1 and hello.get("sim") is True, json.dumps(hello.get("caps")))
+        info = car.info()
+        tz_file = data_dir / "utc_offset_min"
+        check("hello 带的时区生效并保存", info.get("utc_offset_min") == 345 and str(info.get("wall", "")).endswith("+05:45")
+              and tz_file.exists() and tz_file.read_text().strip() == "345", f"{info.get('wall')} {info.get('utc_offset_min')}")
         t0 = time.monotonic()
         n = 0
         while time.monotonic() - t0 < 1.5:
@@ -249,6 +254,10 @@ def run_tests(car: FoxCar, port: int, portal: int, data_dir: Path) -> None:
     path = car.download_session(sid, out)
     meta = json.loads((path / "meta.json").read_text())
     check("meta.json 字段齐全", all(k in meta for k in META_KEYS), ",".join(k for k in META_KEYS if k not in meta))
+    d545 = time.strftime("%Y-%m-%d", time.gmtime(time.time() + 345 * 60))
+    check("会话日期和时间按客户端时区", meta["created_wall"].endswith("+05:45") and meta["ended_wall"].endswith("+05:45")
+          and sid[:10] == meta["created_wall"][:10] and sid[:10] in (d545, time.strftime("%Y-%m-%d", time.gmtime(time.time() + 345 * 60 - 60))),
+          f"{sid} {meta['created_wall']}")
     check("meta.json 摄像头裁剪 5:3", meta["camera"]["width"] == 320 and meta["camera"]["height"] == 192,
           json.dumps(meta["camera"]))
     rows = [json.loads(l) for l in (path / "log.jsonl").read_text().splitlines()]
