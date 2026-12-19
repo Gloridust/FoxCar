@@ -1,6 +1,7 @@
 // RKNN 推理（RV1106，librknnmrt 只支持零拷贝接口）。
 // 输入：图像 [1,96,160,3] uint8 NHWC（归一化在模型里），可选 aux [4]；输出 [steer, throttle, blocked]。
-// 输入输出都按“原生”格式读写：图像按 w_stride 填行，aux/输出按 INT8/FP16/FP32 自行量化与反量化。
+// 输入输出都按“原生”格式读写：图像按 w_stride 填行（uint8，由 NPU 做归一化和量化），
+// aux 按原生类型自行量化并直通（pass_through），输出按 INT8/FP16/FP32 自行反量化。
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -176,7 +177,10 @@ public:
                 return false;
             }
             if (a.n_elems == 4) {
+                // aux 由我们按原生类型和量化参数自己量化（put_value），必须直通。不直通时 RV1106 的运行时
+                // 并不做转换，NPU 读的是一块从没写过的内部缓冲区：板上实测输出与写入的 aux 完全无关。
                 aux_idx_ = i;
+                a.pass_through = 1;
             } else {
                 img_idx_ = i;
                 a.type = RKNN_TENSOR_UINT8;
@@ -369,6 +373,8 @@ bool rknn_bench(const std::string& path, int iters, nlohmann::json* out, std::st
         if (a.n_dims == 4 && (a.dims[3] == 3 || a.dims[1] == 3)) {
             a.type = RKNN_TENSOR_UINT8;
             a.fmt = RKNN_TENSOR_NHWC;
+        } else {
+            a.pass_through = 1;  // 与 RknnPilot 一致：非图像输入按原生格式直通
         }
         ins.push_back(attr_json(a));
         rknn_tensor_mem* m = rknn_create_mem(ctx, a.size_with_stride);

@@ -167,7 +167,16 @@ int pilot_files(const std::string& model, int argc, char** argv) {
         fprintf(stderr, "%s\n", err.c_str());
         return 1;
     }
+    float aux[4] = {0, 0, 0, 0};  // --aux a,b,c,d 作用于它后面的文件
     for (int i = 0; i < argc; i++) {
+        if (std::string(argv[i]) == "--aux") {
+            if (i + 1 >= argc || sscanf(argv[i + 1], "%f,%f,%f,%f", &aux[0], &aux[1], &aux[2], &aux[3]) != 4) {
+                fprintf(stderr, "--aux 后面要跟 4 个逗号分隔的数\n");
+                return 1;
+            }
+            i++;
+            continue;
+        }
         Nv12Image img;
         if (!load_nv12(argv[i], cfg.get_int("record_width"), cfg.get_int("record_height"), &img)) {
             fprintf(stderr, "读不了 %s（必须是 %dx%d 的 NV12）\n", argv[i], cfg.get_int("record_width"),
@@ -176,9 +185,11 @@ int pilot_files(const std::string& model, int argc, char** argv) {
         }
         PilotInput in;
         in.frame = img.view();
+        std::copy(aux, aux + 4, in.aux);
         NnOutput out;
         if (!pilot->run(in, &out)) return 1;
-        json j = {{"file", argv[i]}, {"steer", out.steer}, {"throttle", out.throttle}, {"blocked", out.blocked}};
+        json j = {{"file", argv[i]}, {"steer", out.steer}, {"throttle", out.throttle}, {"blocked", out.blocked},
+                  {"aux", {aux[0], aux[1], aux[2], aux[3]}}};
         printf("%s\n", j.dump().c_str());
     }
     return 0;
@@ -352,7 +363,7 @@ int main(int argc, char** argv) {
     } else {
         fprintf(stderr,
                 "用法：foxcar-bench cpu | rknn <模型.rknn> [次数] | pilot <模型.rknn> [次数] | venc [次数] [目录] | gpioinfo\n"
-                "       foxcar-bench pilot-files <模型.rknn> <a.nv12>... | preprocess <in.nv12> <out.rgb>\n");
+                "       foxcar-bench pilot-files <模型.rknn> [--aux a,b,c,d] <a.nv12>... | preprocess <in.nv12> <out.rgb>\n");
         return 2;
     }
     printf("%s\n", out.dump(2).c_str());
