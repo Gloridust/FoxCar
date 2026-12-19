@@ -342,6 +342,10 @@ static void test_controller() {
             r.step();
         }
         CHECK(!r.ctrl.state().blocked_gate && r.ctrl.state().throttle == 0.5f);
+        // 规则打开了却不生效：提示一次，不刷屏
+        int untrained = 0;
+        for (const auto& e : r.events) untrained += e.first == "blocked_untrained";
+        CHECK(untrained == 1);
     }
     {
         // 电池：持续低于截止电压 3 秒后断电

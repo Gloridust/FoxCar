@@ -196,7 +196,9 @@ def build_index(session_dirs, label_shift: int = 0, drop_idle: bool = True, bloc
 
     label_shift=k：第 i 帧的图像配第 i+k 帧的 steer/throttle（补偿人的反应延迟）。
     aux = [v_i / v_max, w_i / w_max, steer_{i+k-1}, throttle_{i+k-1}]（板端喂的是自己上一帧的输出），裁剪到 ±1。
-    没接编码器时 v、w 为 null，用指令速度 cmd_v、cmd_w 代替，和板端（app.cpp）一致；起步帧的判断也用它。
+    没接编码器时 v、w 为 null，改用第 i+k-1 行的指令速度 cmd_v、cmd_w：板端（app.cpp）推理时喂的指令速度
+    是上一帧输出驱动的结果。取第 i 行不行：手动驾驶时第 i 行的 cmd_v 已经朝本帧油门（就是标签）爬升，
+    等于把标签漏进输入。起步帧的判断也用这个速度。
     drop_idle：丢掉「油门为零、前方没受阻」的帧（人为停车、松油门滑行、停着等待：画面里没有停车的理由，
     留着会教模型在空旷路面上无故输出零油门）。起步帧（油门 > 0）保留。
     """
@@ -236,9 +238,10 @@ def build_index(session_dirs, label_shift: int = 0, drop_idle: bool = True, bloc
             if not jpg.exists():
                 stats["missing_jpg"] += 1
                 continue
-            # 没接编码器时 v、w 为 null：用指令速度，和板端喂 aux 的方式一致
-            v = _f(r["v"]) if r["v"] is not None else _f(r.get("cmd_v"))
-            w = _f(r["w"]) if r["w"] is not None else _f(r.get("cmd_w"))
+            p = rows[j - 1] if j - 1 >= 0 else None
+            # 速度：有编码器用本帧实测值（板端喂的也是推理时刻的实测值）；没有时用上一行的指令速度（见文档字符串）
+            v = _f(r["v"]) if r["v"] is not None else (_f(p.get("cmd_v")) if p else 0.0)
+            w = _f(r["w"]) if r["w"] is not None else (_f(p.get("cmd_w")) if p else 0.0)
             st, th = _f(lab["steer"]), _f(lab["throttle"])
             if t_ok and drop_idle and abs(th) < 0.02 and b != 1:
                 if s_ok and lab.get("takeover"):
@@ -251,7 +254,6 @@ def build_index(session_dirs, label_shift: int = 0, drop_idle: bool = True, bloc
             stats["steer_masked"] += not s_ok
             stats["throttle_masked"] += not t_ok
             stats["takeover"] += wgt != 1.0
-            p = rows[j - 1] if j - 1 >= 0 else None
             aux = [np.clip(v / v_max, -1, 1), np.clip(w / w_max, -1, 1),
                    _f(p["steer"]) if p else 0.0, _f(p["throttle"]) if p else 0.0]
             idx.frames.append(str(jpg))

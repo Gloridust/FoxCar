@@ -119,6 +119,7 @@ private:
     int64_t takeover_last_active_ = 0;
     bool gate_ = false;
     int64_t gate_since_ = 0;
+    bool gate_untrained_warned_ = false;  // 这次进入 auto 后是否已经提示过「受阻输出没训练过」
     bool watchdog_ = false;
     bool was_moving_ = false;
 

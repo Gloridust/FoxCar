@@ -97,6 +97,7 @@ void Controller::set_mode(Mode m) {
     mode_ = m;
     takeover_ = false;
     gate_ = false;
+    gate_untrained_warned_ = false;
     if (m != Mode::Agent) agent_active_ = false;
 }
 
@@ -274,8 +275,16 @@ Controller::Output Controller::update(int64_t now, bool enc_ok, int64_t enc_l, i
                 steer = nn_.steer;
                 thr = nn_throttle_deadband(nn_.throttle, p_.nn_deadband);
                 // 受阻禁止前进（默认关闭）：概率超过 blocked_stop 进入，降到 blocked_release 以下解除
-                if (p_.blocked_stop <= 0 || !nn_.blocked_valid) {
+                if (p_.blocked_stop <= 0) {
                     gate_ = false;
+                } else if (!nn_.blocked_valid) {
+                    // 模型的受阻输出没训练过（说明文件 blocked_trained=false）：规则不生效。
+                    // 打开了这条规则的人要知道它没起作用，每次进入 auto（或在 auto 里打开规则）提示一次
+                    gate_ = false;
+                    if (!gate_untrained_warned_) {
+                        gate_untrained_warned_ = true;
+                        emit("warn", "blocked_untrained", "当前模型的受阻输出没有训练过，受阻禁止前进不生效");
+                    }
                 } else if (!gate_ && nn_.blocked > p_.blocked_stop) {
                     gate_ = true;
                     gate_since_ = now;

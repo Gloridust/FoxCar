@@ -92,7 +92,7 @@
 - `blocked_gate`：`auto` 模式下因为模型判断前方受阻而禁止前进（见「仲裁与安全」）。
 - `tof_mm`：预留给测距模块，目前没有驱动，恒为 `null`。
 - `ack`：`mode` 和 `record` 消息的回复。
-- `event` 的 `level`：`info`、`warn`、`error`。`code` 有：`mode`、`estop`、`estop_clear`、`watchdog`、`takeover`、`takeover_end`、`stall`、`stall_cleared`、`battery_low`、`battery_cutoff`、`record_start`、`record_stop`、`record_stopped`（空间不足等原因自动停止）、`gamepad`、`gamepad_lost`、`supervisor_lost`、`blocked`、`blocked_clear`、`blocked_timeout`、`camera`、`model`。
+- `event` 的 `level`：`info`、`warn`、`error`。`code` 有：`mode`、`estop`、`estop_clear`、`watchdog`、`takeover`、`takeover_end`、`stall`、`stall_cleared`、`battery_low`、`battery_cutoff`、`record_start`、`record_stop`、`record_stopped`（空间不足等原因自动停止）、`gamepad`、`gamepad_lost`、`supervisor_lost`、`blocked`、`blocked_clear`、`blocked_timeout`、`blocked_untrained`、`camera`、`model`。
 - `error`：消息不是合法 JSON，或 `type` 未知。
 
 ## 模式
@@ -117,7 +117,7 @@
 5. **安全限制**：检测到堵转（占空比够大但轮速接近零超过 `stall_time_s`）→ 停车并发 `stall` 事件，指令回零后解除；电池电压低于 `battery_low_v` 时限速一半，低于 `battery_cutoff_v` 持续 3 秒停车。（规划中：接测距模块后，前方距离小于停车距离时油门上限为 0。还没实现。）
    `auto` 模式下对模型输出的两条处理（只改指令，录制的 `nn_*` 仍是模型原始输出）：
    - **油门死区**：模型油门绝对值小于 `nn_throttle_deadband`（0.1）时当作 0。模型想停车时油门输出常在 0.04~0.09，经过电机死区补偿会变成缓慢前蹭。`agent` 模式的 `follow_model` 技能同样处理。
-   - **受阻禁止前进**（默认关闭）：`auto_blocked_stop` 设成大于 0（例如 0.8）后，模型的受阻概率超过它就禁止前进（只能转向、后退），降到 `auto_blocked_release`（0.5）以下才解除，进入和解除时分别发 `blocked`、`blocked_clear` 事件。人工接管期间重新计时。持续禁止前进超过 `auto_blocked_timeout_s`（5 秒）就切回 `manual` 并发 `blocked_timeout` 事件：误报时不会一直停着，真有障碍时也不会在人走近后突然起步。技能自己检查受阻（阈值固定 0.8），不受这几个参数影响。模型的说明文件写了 `blocked_trained: false`（训练数据缺受阻或不受阻标签，见 [data-format.md](data-format.md)）时，技能和这条规则都不用它的受阻输出。
+   - **受阻禁止前进**（默认关闭）：`auto_blocked_stop` 设成大于 0（例如 0.8）后，模型的受阻概率超过它就禁止前进（只能转向、后退），降到 `auto_blocked_release`（0.5）以下才解除，进入和解除时分别发 `blocked`、`blocked_clear` 事件。人工接管期间重新计时。持续禁止前进超过 `auto_blocked_timeout_s`（5 秒）就切回 `manual` 并发 `blocked_timeout` 事件：误报时不会一直停着，真有障碍时也不会在人走近后突然起步。技能自己检查受阻（阈值固定 0.8），不受这几个参数影响。模型的说明文件写了 `blocked_trained: false`（训练数据缺受阻或不受阻标签，见 [data-format.md](data-format.md)）时，技能和这条规则都不用它的受阻输出；这时打开了这条规则，进入 `auto` 后会发一次 `blocked_untrained`（warn）事件，说明规则没有生效。
 6. **限幅与斜坡**：速度不超过 `v_max`、`w_max`，加速度不超过 `accel_max`，减速允许两倍。
 
 另外两条兜底：

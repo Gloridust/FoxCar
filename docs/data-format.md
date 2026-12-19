@@ -106,7 +106,7 @@
 | 张量 | 形状 | 说明 |
 | --- | --- | --- |
 | 输入 `image` | `[1, 96, 160, 3]` uint8，NHWC，RGB | 原始像素。除以 255 由转换时的 `mean=0`、`std=255` 做进模型 |
-| 输入 `aux`（可选） | `[1, 4, 1, 1]` float | `[v / v_max, w / w_max, 上一帧 steer, 上一帧 throttle]`，裁剪到 ±1。没接编码器（`v`、`w` 为 null）时用 `cmd_v`、`cmd_w`，训练和板端一致。说明文件里 `aux_enabled=false` 时板端喂全零 |
+| 输入 `aux`（可选） | `[1, 4, 1, 1]` float | `[v / v_max, w / w_max, 上一帧 steer, 上一帧 throttle]`，裁剪到 ±1。没接编码器（`v`、`w` 为 null）时板端喂推理时刻的指令速度，训练取上一行的 `cmd_v`、`cmd_w`（本行的已经朝本帧油门变化，会泄漏标签）。说明文件里 `aux_enabled=false` 时板端喂全零 |
 | 输出 `out` | `[1, 3, 1, 1]` float | `tanh([steer, throttle, blocked])`，都在 [-1, 1]。受阻概率 = (y + 1) / 2 |
 
 为什么都是 4 维：RV1106 的运行时只稳定支持 4 维输入输出，所以模型头用 1×1 卷积，不用全连接层。

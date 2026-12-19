@@ -106,13 +106,14 @@ def test_nulls_and_idle_filter():
 
 
 def test_aux_without_encoders():
-    # 没接编码器：v、w 为 null，aux 用指令速度 cmd_v、cmd_w（和板端一致），并裁剪到 ±1
-    rows = [_row(0, v=None, w=None, cmd_v=0.25, cmd_w=-1.5), _row(1, v=None, w=None, cmd_v=0.9, cmd_w=6.0)]
+    # 没接编码器：v、w 为 null，aux 用上一行的指令速度 cmd_v、cmd_w（本行的会泄漏本帧油门），裁剪到 ±1；
+    # 有编码器时用本行实测值
+    rows = [_row(0, v=None, w=None, cmd_v=0.25, cmd_w=-1.5), _row(1, v=None, w=None, cmd_v=0.9, cmd_w=6.0),
+            _row(2, v=None, w=None, cmd_v=0.1, cmd_w=0.1), _row(3, v=0.1, w=0.3, cmd_v=0.4, cmd_w=0.0)]
     with tempfile.TemporaryDirectory() as t:
         idx = build_index([_session(Path(t), rows)])
-        assert np.allclose(idx.aux[0, :2], [0.5, -0.5]), idx.aux
-        assert np.allclose(idx.aux[1, :2], [1.0, 1.0]), idx.aux
-        assert np.allclose(idx.v, [0.25, 0.9])
+        assert np.allclose(idx.aux[:, :2], [[0, 0], [0.5, -0.5], [1.0, 1.0], [0.2, 0.1]]), idx.aux
+        assert np.allclose(idx.v, [0, 0.25, 0.9, 0.1])
 
 
 def test_label_shift_aux():
