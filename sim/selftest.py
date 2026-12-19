@@ -102,8 +102,39 @@ def check_session_format():
     return {"frames": 40}
 
 
+def check_safety_rule():
+    """板端安全规则的状态机：死区、迟滞门控、连续打开超时。"""
+    from sim.evaluate import Runner, SafetyRule
+    r = Runner.__new__(Runner)          # 只测规则本身，不需要世界和模型
+    r.rule, r.dt = SafetyRule.parse("db=0.1,on=0.8,off=0.5,t=5"), 0.05
+    r.reset_rule()
+    assert r._apply_rule(0.2, 0.05, 0.1) == (0.2, 0.0)          # 死区
+    assert r._apply_rule(0.2, -0.3, 0.1) == (0.2, -0.3)         # 倒车不受死区影响
+    assert r._apply_rule(0.2, 0.6, 0.7) == (0.2, 0.6) and not r.gate   # 0.7 < on，不开
+    assert r._apply_rule(0.3, 0.6, 0.85) == (0.3, 0.0) and r.gate      # 打开：油门 ≤ 0，转向照常
+    assert r._apply_rule(0.3, 0.6, 0.6) == (0.3, 0.0) and r.gate       # 迟滞：0.6 > off，保持
+    assert r._apply_rule(0.3, -0.4, 0.6) == (0.3, -0.4)                # 打开时允许倒车
+    assert r._apply_rule(0.3, 0.6, 0.45) == (0.3, 0.6) and not r.gate  # < off，关
+    n = 0
+    while not r.timeout_now:
+        r._apply_rule(0.1, 0.5, 0.9)
+        n += 1
+        assert n < 200
+    assert n == 101, n                                               # 连续打开超过 5 s（101 × 50 ms）才超时
+    assert r.ended and r._apply_rule(0.5, 0.8, 0.0) == (0.0, 0.0)      # 超时后一直停车
+    r.reset_rule()
+    for _ in range(80):
+        r._apply_rule(0.0, 0.5, 0.9)
+    r._apply_rule(0.0, 0.5, 0.3)                                     # 中途关一次，计时清零
+    for _ in range(100):
+        r._apply_rule(0.0, 0.5, 0.9)
+    assert not r.ended
+    return {"ticks_to_timeout": n}
+
+
 def main():
-    for f in (check_camera, check_render_handedness, check_vehicle, check_expert_sign, check_session_format):
+    for f in (check_camera, check_render_handedness, check_vehicle, check_expert_sign, check_session_format,
+              check_safety_rule):
         print(f.__name__, "ok", f())
 
 
