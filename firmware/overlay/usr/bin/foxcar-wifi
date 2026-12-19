@@ -1,0 +1,929 @@
+#!/bin/sh
+# shellcheck shell=dash
+# foxcar-wifi：FoxCar 板端 WiFi 管理（客户端/热点切换、扫描、配网）。
+# 接口约定见 docs/protocol.md「板端脚本」：结果是一行 JSON 打到标准输出，退出码 0 表示成功，
+# 失败时输出 {"ok":false,"error":"..."}，退出码非 0。
+#
+#   foxcar-wifi status
+#   foxcar-wifi scan
+#   foxcar-wifi connect <ssid> <psk>   psk 传空字符串表示开放网络；最多阻塞约 45 秒
+#   foxcar-wifi ap on|off               on 约 5–15 秒；off 最多约 28 秒
+# 耗时上限按 foxcar 守护进程的超时设计（connect 60 秒、ap 30 秒、scan 25 秒、status 8 秒）。
+# 注意：只有一块无线网卡，热点和客户端不能同时开。手机连着热点调用 connect / ap off 时，
+# 热点会先关掉，这次请求的响应送不回手机；失败时约 40 秒内热点自动恢复。
+# 以下给 init 脚本用：
+#   foxcar-wifi boot    开机：接管厂商的 rkwifi_server；有保存的网络就连，30 秒连不上就开热点
+#   foxcar-wifi guard   常驻：修复被厂商脚本破坏的状态（S99hciinit 会在热点模式下再起一个 udhcpc）
+#   foxcar-wifi stop    停掉本脚本起的所有进程
+#
+# 为什么不用厂商的 rkwifi_server：它在每次断线时 ip addr flush wlan0，DHCP 慢时 killall udhcpc
+# （连 eth0 的一起杀），连上后把其他已保存网络全部禁用，wpa_supplicant 重启后不会重新接管，
+# 也没有热点功能。所以开机时等它起来后停掉，由本脚本直接管 wpa_supplicant、udhcpc、hostapd、dnsmasq。
+#
+# 只用出厂镜像已有的工具：busybox（ash、awk、od、ip、udhcpc）、wpa_supplicant/wpa_cli 2.6、
+# hostapd 2.6、dnsmasq 2.85、iw。热点固定 192.168.4.1/24，DNS 把所有域名解析到本机，
+# 由 foxcar 守护进程在 80 端口做强制门户跳转。
+#
+# 可用环境变量覆盖（测试用）：FOXCAR_WIFI_IFACE FOXCAR_RUN_DIR FOXCAR_SYS_NET FOXCAR_PROC
+#   FOXCAR_WPA_CONF FOXCAR_WPA_CTRL FOXCAR_AP_CONF FOXCAR_NET_LOG FOXCAR_WIFI_TIMEOUT
+#   FOXCAR_WIFI_STA_FALLBACK（客户端模式掉线多少秒后自动开热点，0 = 不自动，默认 0）
+
+export LC_ALL=C
+# /etc/default/foxcar 里可以覆盖下面的 FOXCAR_* 设置
+# shellcheck source=/dev/null
+[ -r "${FOXCAR_DEFAULTS:-/etc/default/foxcar}" ] && . "${FOXCAR_DEFAULTS:-/etc/default/foxcar}"
+case ":$PATH:" in
+*:/sbin:*) ;;
+*) PATH=$PATH:/sbin:/usr/sbin ;;
+esac
+
+IFACE=${FOXCAR_WIFI_IFACE:-wlan0}
+RUN_DIR=${FOXCAR_RUN_DIR:-/var/run/foxcar}
+SYS_NET=${FOXCAR_SYS_NET:-/sys/class/net}
+PROC=${FOXCAR_PROC:-/proc}
+WPA_CONF=${FOXCAR_WPA_CONF:-/data/wpa_supplicant.conf}
+WPA_CTRL=${FOXCAR_WPA_CTRL:-/var/run/wpa_supplicant}
+AP_CONF=${FOXCAR_AP_CONF:-/userdata/foxcar/ap.conf}
+LOG=${FOXCAR_NET_LOG:-/var/log/foxcar-net.log}
+TIMEOUT=${FOXCAR_WIFI_TIMEOUT:-30}
+# ap off 要在守护进程的 30 秒超时内返回（失败还要留时间重开热点），所以等待时间更短
+AP_OFF_TIMEOUT=${FOXCAR_WIFI_AP_OFF_TIMEOUT:-18}
+STA_FALLBACK=${FOXCAR_WIFI_STA_FALLBACK:-0}
+
+NL='
+'
+AP_IP=192.168.4.1
+AP_PREFIX=24
+AP_DHCP_RANGE=192.168.4.10,192.168.4.100,255.255.255.0,1h
+DEFAULT_PSK=foxcar123
+# SDK 板级配置里 LF_WIFI_SSID 的占位值，出厂 /data/wpa_supplicant.conf 里就是它
+PLACEHOLDER_SSID="Your wifi ssid"
+
+MODE_FILE=$RUN_DIR/wifi.mode
+LOCK_DIR=$RUN_DIR/wifi.lock
+SCAN_CACHE=$RUN_DIR/scan.json
+HOSTAPD_CONF=$RUN_DIR/hostapd.conf
+HOSTAPD_PID=$RUN_DIR/hostapd.pid
+DNSMASQ_CONF=$RUN_DIR/dnsmasq.conf
+DNSMASQ_PID=$RUN_DIR/dnsmasq.pid
+WPA_PID=$RUN_DIR/wpa_supplicant.pid
+DHCP_PID=$RUN_DIR/udhcpc.$IFACE.pid
+GUARD_PID=$RUN_DIR/wifi-guard.pid
+
+# ---------------------------------------------------------------- JSON
+# awk 函数库：字节数组 <-> 字符串，wpa_cli/iw 的转义还原，JSON 字符串编码。
+# 合法 UTF-8 原样输出，非法字节换成 U+FFFD，引号、反斜杠、控制字符转义，保证输出是合法 JSON。
+AWK_LIB='
+function _init(i) { for (i = 1; i < 256; i++) _ORD[sprintf("%c", i)] = i; _done = 1 }
+function hexd(c) { return index("0123456789abcdef", tolower(c)) - 1 }
+function tobytes(s, b,   i, n) {
+	if (!_done) _init()
+	n = length(s)
+	for (i = 1; i <= n; i++) b[i] = _ORD[substr(s, i, 1)]
+	return n
+}
+# wpa_cli / iw 打印 SSID 时的转义：\\ \" \e \n \r \t \xHH
+function unesc(s, b,   i, n, m, c, x, y) {
+	if (!_done) _init()
+	n = length(s)
+	m = 0
+	for (i = 1; i <= n; i++) {
+		c = substr(s, i, 1)
+		if (c == "\\" && i < n) {
+			c = substr(s, i + 1, 1)
+			if (c == "x" && i + 3 <= n) {
+				x = hexd(substr(s, i + 2, 1))
+				y = hexd(substr(s, i + 3, 1))
+				if (x >= 0 && y >= 0) { b[++m] = x * 16 + y; i += 3; continue }
+			}
+			if (c == "n") { b[++m] = 10; i++; continue }
+			if (c == "r") { b[++m] = 13; i++; continue }
+			if (c == "t") { b[++m] = 9; i++; continue }
+			if (c == "e") { b[++m] = 27; i++; continue }
+			if (c == "\\" || c == "\"") { b[++m] = _ORD[c]; i++; continue }
+			c = "\\"
+		}
+		b[++m] = _ORD[c]
+	}
+	return m
+}
+function jbytes(b, n,   i, j, c, d, need, cp, ok, out) {
+	out = "\""
+	i = 1
+	while (i <= n) {
+		c = b[i] + 0
+		if (c < 128) {
+			if (c == 34) out = out "\\\""
+			else if (c == 92) out = out "\\\\"
+			else if (c < 32 || c == 127) out = out sprintf("\\u%04x", c)
+			else out = out sprintf("%c", c)
+			i++
+			continue
+		}
+		need = 0
+		if (c >= 194 && c <= 223) { need = 1; cp = c - 192 }
+		else if (c >= 224 && c <= 239) { need = 2; cp = c - 224 }
+		else if (c >= 240 && c <= 244) { need = 3; cp = c - 240 }
+		ok = (need > 0 && i + need <= n)
+		for (j = 1; ok && j <= need; j++) {
+			d = b[i + j] + 0
+			if (d < 128 || d > 191) ok = 0
+			else cp = cp * 64 + d - 128
+		}
+		if (ok && need == 2 && (cp < 2048 || (cp >= 55296 && cp <= 57343))) ok = 0
+		if (ok && need == 3 && (cp < 65536 || cp > 1114111)) ok = 0
+		if (ok) {
+			for (j = 0; j <= need; j++) out = out sprintf("%c", b[i + j])
+			i += need + 1
+		} else {
+			out = out sprintf("%c%c%c", 239, 191, 189)
+			i++
+		}
+	}
+	return out "\""
+}
+function jstr(s,   b, n) { split("", b); n = tobytes(s, b); return jbytes(b, n) }
+function jesc(s,   b, n) { split("", b); n = unesc(s, b); return jbytes(b, n) }
+# 转义后的 SSID 还原成十六进制（和 wpa_cli set_network ssid <hex> 同一种写法）
+function hexesc(s,   b, n, i, out) {
+	split("", b)
+	n = unesc(s, b)
+	out = ""
+	for (i = 1; i <= n; i++) out = out sprintf("%02x", b[i])
+	return out
+}
+'
+
+# 任意字节串 -> JSON 字符串（带引号）。经 od 转成字节值，换行等字符也不会丢。
+json_str() {
+	printf '%s' "$1" | od -An -v -tu1 | awk "$AWK_LIB"'
+		BEGIN { split("", B) }
+		{ for (i = 1; i <= NF; i++) B[++N] = $i }
+		END { printf "%s", jbytes(B, N + 0) }'
+}
+
+# 有值输出 JSON 字符串，没值输出 null
+json_str_or_null() {
+	if [ -n "$1" ]; then json_str "$1"; else printf 'null'; fi
+}
+
+out_ok() { # 可选参数：已经编码好的 ,"key":value 片段
+	printf '{"ok":true%s}\n' "${1:-}"
+	exit 0
+}
+
+out_err() {
+	log "失败：$1"
+	printf '{"ok":false,"error":%s}\n' "$(json_str "$1")"
+	exit 1
+}
+
+log() {
+	echo "$(date '+%Y-%m-%d %H:%M:%S') foxcar-wifi[$$]: $*" >>"$LOG" 2>/dev/null
+}
+
+# 日志在 tmpfs 里，超过 256KB 就转存一份旧的
+log_rotate() {
+	[ -n "$(find "$LOG" -size +256k 2>/dev/null)" ] && mv -f "$LOG" "$LOG.1"
+}
+
+# 把外部命令的输出记进日志
+run_log() {
+	log "+ $*"
+	"$@" >>"$LOG" 2>&1
+}
+
+hex_of() {
+	printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n'
+}
+
+byte_len() {
+	printf '%s' "$1" | wc -c | tr -d ' '
+}
+
+# ---------------------------------------------------------------- 进程
+pid_alive() {
+	[ -n "${1:-}" ] && kill -0 "$1" 2>/dev/null
+}
+
+pidfile_pid() {
+	local p
+	p=$(cat "$1" 2>/dev/null) || return 1
+	pid_alive "$p" || return 1
+	echo "$p"
+}
+
+wait_dead() { # pid 最多等几秒
+	local n=0
+	while pid_alive "$1"; do
+		[ "$n" -ge $(($2 * 5)) ] && return 1
+		usleep 200000
+		n=$((n + 1))
+	done
+	return 0
+}
+
+kill_pid() {
+	pid_alive "$1" || return 0
+	kill "$1" 2>/dev/null
+	wait_dead "$1" 5 || kill -9 "$1" 2>/dev/null
+}
+
+kill_pidfile() {
+	local p
+	p=$(cat "$1" 2>/dev/null)
+	[ -n "$p" ] && kill_pid "$p"
+	rm -f "$1"
+}
+
+# 按进程名（/proc/PID/comm）和命令行里必须出现的字符串找进程
+pids_of() {
+	local d c
+	for d in "$PROC"/[0-9]*; do
+		c=
+		read -r c 2>/dev/null <"$d/comm" || continue
+		[ "$c" = "$1" ] || continue
+		if [ -n "${2:-}" ]; then
+			tr '\0' ' ' 2>/dev/null <"$d/cmdline" | grep -q -- "$2" || continue
+		fi
+		echo "${d##*/}"
+	done
+}
+
+# 命令行里含某个字符串的进程（脚本的 comm 不可靠时用）
+pids_with_arg() {
+	local d
+	for d in "$PROC"/[0-9]*; do
+		[ "${d##*/}" = "$$" ] && continue
+		tr '\0' ' ' 2>/dev/null <"$d/cmdline" | grep -q -- "$1" && echo "${d##*/}"
+	done
+}
+
+kill_named() { # 进程名 [命令行关键字] [保留的 pid]
+	local p
+	for p in $(pids_of "$1" "${2:-}"); do
+		[ "$p" = "${3:-}" ] && continue
+		[ "$p" = "$$" ] && continue
+		log "停止 $1（pid $p）"
+		kill_pid "$p"
+	done
+}
+
+# ---------------------------------------------------------------- 锁
+# mkdir 是原子操作；锁目录里记 pid，持锁进程死掉后自动作废。不用 flock，免得后台进程继承锁的 fd。
+lock_take() { # 最多等几秒
+	local n=0 p
+	mkdir -p "$RUN_DIR"
+	while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+		p=$(cat "$LOCK_DIR/pid" 2>/dev/null)
+		if [ -n "$p" ] && ! pid_alive "$p"; then
+			rm -rf "$LOCK_DIR"
+			continue
+		fi
+		[ "$n" -ge "$1" ] && return 1
+		sleep 1
+		n=$((n + 1))
+	done
+	echo $$ >"$LOCK_DIR/pid"
+	LOCKED=1
+	return 0
+}
+
+lock_drop() {
+	if [ "${LOCKED:-0}" = 1 ]; then
+		rm -rf "$LOCK_DIR"
+		LOCKED=0
+	fi
+}
+
+trap 'lock_drop' EXIT
+trap 'lock_drop; exit 1' INT TERM HUP
+
+# ---------------------------------------------------------------- 状态
+iface_exists() {
+	[ -e "$SYS_NET/$IFACE" ]
+}
+
+iface_ip() {
+	ip addr show dev "$IFACE" 2>/dev/null | awk '$1 == "inet" { split($2, a, "/"); print a[1]; exit }'
+}
+
+wpa() {
+	wpa_cli -p "$WPA_CTRL" -i "$IFACE" "$@" 2>/dev/null
+}
+
+wpa_alive() {
+	[ "$(wpa ping)" = "PONG" ]
+}
+
+wpa_status_field() {
+	wpa status | sed -n "s/^$1=//p" | head -n 1
+}
+
+current_mode() {
+	local m
+	m=$(cat "$MODE_FILE" 2>/dev/null)
+	case "$m" in
+	ap)
+		pidfile_pid "$HOSTAPD_PID" >/dev/null && { echo ap; return; }
+		;;
+	esac
+	if wpa_alive; then echo sta; else echo off; fi
+}
+
+set_mode() {
+	mkdir -p "$RUN_DIR"
+	echo "$1" >"$MODE_FILE"
+}
+
+# 出厂 /data/wpa_supplicant.conf 里只有占位网络时视为没有保存的网络
+saved_network_count() {
+	[ -f "$WPA_CONF" ] || { echo 0; return; }
+	awk -v ph="\"$PLACEHOLDER_SSID\"" '
+		/^[ \t]*network[ \t]*=[ \t]*\{/ { inblk = 1; ssid = ""; next }
+		inblk && /^[ \t]*ssid[ \t]*=/ { sub(/^[ \t]*ssid[ \t]*=[ \t]*/, ""); ssid = $0 }
+		inblk && /^[ \t]*\}/ { if (ssid != "" && ssid != ph) n++; inblk = 0 }
+		END { print n + 0 }' "$WPA_CONF"
+}
+
+ap_mac_suffix() {
+	tr -d ':\n' 2>/dev/null <"$SYS_NET/$IFACE/address" | sed 's/.*\(....\)$/\1/' | tr 'abcdef' 'ABCDEF'
+}
+
+ap_conf_get() {
+	sed -n "s/^$1=//p" "$AP_CONF" 2>/dev/null | tail -n 1 | tr -d '\r'
+}
+
+# 首次使用时生成热点配置
+ap_conf_init() {
+	[ -f "$AP_CONF" ] && return 0
+	mkdir -p "$(dirname "$AP_CONF")" || return 1
+	cat >"$AP_CONF" <<EOF
+# FoxCar 热点设置。改完执行 foxcar-wifi ap on（或重启）生效。
+# AP_SSID 留空表示 FoxCar-<网卡 MAC 后四位>
+AP_SSID=
+# WPA2 密码，8 到 63 个字符。出厂默认 $DEFAULT_PSK，请改掉
+AP_PSK=$DEFAULT_PSK
+# 2.4GHz 信道 1–13
+AP_CHANNEL=6
+# 国家码，例如 CN；留空不设置
+AP_COUNTRY=
+EOF
+	log "生成热点配置 $AP_CONF"
+}
+
+ap_ssid() {
+	local s
+	s=$(ap_conf_get AP_SSID)
+	[ -n "$s" ] || s="FoxCar-$(ap_mac_suffix)"
+	echo "$s"
+}
+
+# ---------------------------------------------------------------- 扫描
+# wpa_cli scan_results -> JSON 数组（不含外层），按信号强度降序，同名合并，隐藏网络跳过
+parse_wpa_scan() {
+	awk "$AWK_LIB"'
+		BEGIN { FS = "\t" }
+		NR > 1 && NF >= 5 && $5 != "" { add(jesc($5), $3 + 0, ($4 ~ /WPA|RSN|WEP|SAE|PSK|EAP/) ? "true" : "false") }
+		function add(k, r, s) {
+			# 隐藏网络：SSID 为空或全是 0 字节
+			if (k ~ /^"(\\u0000)*"$/) return
+			if (!(k in rssi)) { keys[++cnt] = k; rssi[k] = r; sec[k] = s }
+			else if (r > rssi[k]) { rssi[k] = r; sec[k] = s }
+		}
+		END { emit() }
+		function emit(   i, j, t, sep) {
+			for (i = 1; i <= cnt; i++)
+				for (j = i + 1; j <= cnt; j++)
+					if (rssi[keys[j]] > rssi[keys[i]]) { t = keys[i]; keys[i] = keys[j]; keys[j] = t }
+			for (i = 1; i <= cnt; i++) {
+				printf "%s{\"ssid\":%s,\"rssi\":%d,\"secure\":%s}", sep, keys[i], rssi[keys[i]], sec[keys[i]]
+				sep = ","
+			}
+		}'
+}
+
+# iw dev wlan0 scan -> 同上
+parse_iw_scan() {
+	awk "$AWK_LIB"'
+		/^BSS / { flush(); have = 1; ssid = ""; sig = -100; s = "false"; next }
+		/^\tSSID: / { ssid = substr($0, 8) }
+		/^\tsignal: / { sig = $2 + 0 }
+		/^\tcapability:/ && /Privacy/ { s = "true" }
+		/^\tRSN:/ || /^\tWPA:/ { s = "true" }
+		function flush(   k) {
+			if (!have || ssid == "") return
+			k = jesc(ssid)
+			if (k ~ /^"(\\u0000)*"$/) return
+			if (!(k in rssi)) { keys[++cnt] = k; rssi[k] = sig; sec[k] = s }
+			else if (sig > rssi[k]) { rssi[k] = sig; sec[k] = s }
+		}
+		END {
+			flush()
+			for (i = 1; i <= cnt; i++)
+				for (j = i + 1; j <= cnt; j++)
+					if (rssi[keys[j]] > rssi[keys[i]]) { t = keys[i]; keys[i] = keys[j]; keys[j] = t }
+			for (i = 1; i <= cnt; i++) {
+				printf "%s{\"ssid\":%s,\"rssi\":%d,\"secure\":%s}", sep, keys[i], rssi[keys[i]], sec[keys[i]]
+				sep = ","
+			}
+		}'
+}
+
+# 实时扫描，成功时打印网络数组并更新缓存
+scan_live() {
+	local list n=0 res
+	if wpa_alive; then
+		res=$(wpa scan)
+		case "$res" in
+		OK | FAIL-BUSY) ;;
+		*) log "wpa_cli scan 返回 $res" ;;
+		esac
+		# 结果通常 2–4 秒内到齐；等到结果数不再增加
+		local last=-1 cur
+		while [ "$n" -lt 8 ]; do
+			sleep 1
+			cur=$(wpa scan_results | wc -l)
+			[ "$n" -ge 3 ] && [ "$cur" -gt 1 ] && [ "$cur" -eq "$last" ] && break
+			last=$cur
+			n=$((n + 1))
+		done
+		list=$(wpa scan_results | parse_wpa_scan)
+	else
+		ip link set "$IFACE" up 2>/dev/null
+		if [ "$(current_mode)" = ap ]; then
+			# 热点模式下要驱动支持 ap-force，不支持就用缓存
+			res=$(iw dev "$IFACE" scan ap-force 2>>"$LOG") || return 1
+		else
+			res=$(iw dev "$IFACE" scan 2>>"$LOG") || return 1
+		fi
+		list=$(printf '%s\n' "$res" | parse_iw_scan)
+	fi
+	mkdir -p "$RUN_DIR"
+	printf '%s\n' "$list" >"$SCAN_CACHE"
+	printf '%s' "$list"
+}
+
+# 切到热点前先扫一次，热点模式下扫不了时页面还能拿到列表
+scan_refresh_cache() {
+	scan_live >/dev/null 2>&1 || log "扫描失败，保留旧的扫描缓存"
+}
+
+# ---------------------------------------------------------------- 客户端模式
+wpa_conf_init() {
+	[ -f "$WPA_CONF" ] && grep -q '^ctrl_interface=' "$WPA_CONF" && return 0
+	mkdir -p "$(dirname "$WPA_CONF")"
+	if [ -f "$WPA_CONF" ]; then
+		# 有网络但缺头部：补上
+		{
+			echo "ctrl_interface=$WPA_CTRL"
+			echo "update_config=1"
+			cat "$WPA_CONF"
+		} >"$WPA_CONF.tmp" && mv "$WPA_CONF.tmp" "$WPA_CONF"
+	else
+		printf 'ctrl_interface=%s\nap_scan=1\nupdate_config=1\n' "$WPA_CTRL" >"$WPA_CONF"
+	fi
+	log "初始化 $WPA_CONF"
+}
+
+stop_ap() {
+	kill_pidfile "$DNSMASQ_PID"
+	kill_pidfile "$HOSTAPD_PID"
+	kill_named hostapd "$IFACE"
+	kill_named dnsmasq "$DNSMASQ_CONF"
+}
+
+stop_sta() {
+	if wpa_alive; then
+		wpa terminate >/dev/null
+	fi
+	kill_pidfile "$WPA_PID"
+	kill_named wpa_supplicant "$IFACE"
+	kill_pidfile "$DHCP_PID"
+	kill_named udhcpc "$IFACE"
+}
+
+# 厂商的 rkwifi_server 会和我们抢 wpa_supplicant，见文件头
+stop_vendor() {
+	kill_named rkwifi_server
+}
+
+start_dhcp() {
+	pidfile_pid "$DHCP_PID" >/dev/null && return 0
+	kill_named udhcpc "$IFACE"
+	run_log udhcpc -i "$IFACE" -b -R -t 4 -T 3 -A 5 -p "$DHCP_PID"
+}
+
+sta_up() {
+	local n=0
+	stop_vendor
+	stop_ap
+	ip addr flush dev "$IFACE" 2>/dev/null
+	ip link set "$IFACE" up 2>/dev/null
+	wpa_conf_init
+	if ! wpa_alive; then
+		kill_named wpa_supplicant "$IFACE"
+		mkdir -p "$WPA_CTRL"
+		run_log wpa_supplicant -B -D nl80211 -i "$IFACE" -c "$WPA_CONF" -P "$WPA_PID"
+		while ! wpa_alive; do
+			[ "$n" -ge 25 ] && return 1
+			usleep 200000
+			n=$((n + 1))
+		done
+	fi
+	start_dhcp
+	set_mode sta
+	return 0
+}
+
+# 等到关联成功并拿到地址；参数是秒数
+sta_wait() {
+	local n=0 st renewed=0 p
+	while [ "$n" -lt "$1" ]; do
+		st=$(wpa_status_field wpa_state)
+		if [ "$st" = COMPLETED ]; then
+			if [ -n "$(iface_ip)" ]; then
+				return 0
+			fi
+			# 关联上了马上让 udhcpc 重新请求，不用等它的重试间隔
+			if [ "$renewed" = 0 ]; then
+				p=$(pidfile_pid "$DHCP_PID") && kill -USR1 "$p" 2>/dev/null
+				renewed=1
+			fi
+		fi
+		sleep 1
+		n=$((n + 1))
+	done
+	return 1
+}
+
+# ---------------------------------------------------------------- 热点模式
+write_ap_files() {
+	local ssid psk ch cc
+	ssid=$(ap_ssid)
+	psk=$(ap_conf_get AP_PSK)
+	ch=$(ap_conf_get AP_CHANNEL)
+	cc=$(ap_conf_get AP_COUNTRY)
+	[ -n "$psk" ] || psk=$DEFAULT_PSK
+	case "$ch" in
+	[1-9] | 1[0-3]) ;;
+	*) ch=6 ;;
+	esac
+	local plen
+	plen=$(byte_len "$psk")
+	if [ "$plen" -lt 8 ] || [ "$plen" -gt 63 ]; then
+		log "AP_PSK 长度 $plen 不合法，改用默认密码"
+		psk=$DEFAULT_PSK
+	fi
+	if printf '%s' "$psk" | grep -q '[[:cntrl:]]'; then
+		psk=$DEFAULT_PSK
+	fi
+	mkdir -p "$RUN_DIR"
+	{
+		echo "interface=$IFACE"
+		echo "driver=nl80211"
+		echo "ctrl_interface=/var/run/hostapd"
+		# 十六进制写 SSID，任何字符都不用转义
+		echo "ssid2=$(hex_of "$ssid")"
+		echo "utf8_ssid=1"
+		echo "hw_mode=g"
+		echo "channel=$ch"
+		echo "ieee80211n=1"
+		echo "wmm_enabled=1"
+		echo "auth_algs=1"
+		echo "ignore_broadcast_ssid=0"
+		echo "wpa=2"
+		echo "wpa_key_mgmt=WPA-PSK"
+		echo "rsn_pairwise=CCMP"
+		echo "wpa_passphrase=$psk"
+		if [ -n "$cc" ]; then
+			echo "country_code=$cc"
+			echo "ieee80211d=1"
+		fi
+	} >"$HOSTAPD_CONF"
+	chmod 600 "$HOSTAPD_CONF"
+	cat >"$DNSMASQ_CONF" <<EOF
+interface=$IFACE
+bind-interfaces
+listen-address=$AP_IP
+no-resolv
+no-hosts
+no-poll
+user=root
+dhcp-authoritative
+dhcp-range=$AP_DHCP_RANGE
+dhcp-option=option:router,$AP_IP
+dhcp-option=option:dns-server,$AP_IP
+dhcp-leasefile=$RUN_DIR/dnsmasq.leases
+# 所有域名都解析到本机：手机检测到强制门户后自动弹出配网页
+address=/#/$AP_IP
+EOF
+}
+
+start_dnsmasq() {
+	pidfile_pid "$DNSMASQ_PID" >/dev/null && return 0
+	kill_named dnsmasq "$DNSMASQ_CONF"
+	run_log dnsmasq -C "$DNSMASQ_CONF" -x "$DNSMASQ_PID"
+}
+
+ap_up() {
+	local n=0
+	ap_conf_init || log "无法创建 $AP_CONF，用默认热点设置"
+	write_ap_files
+	stop_vendor
+	stop_sta
+	stop_ap
+	ip addr flush dev "$IFACE" 2>/dev/null
+	ip link set "$IFACE" up 2>/dev/null
+	# hostapd -B 在接口初始化完成后才转入后台，初始化失败直接返回非零
+	run_log hostapd -B -P "$HOSTAPD_PID" "$HOSTAPD_CONF" || return 1
+	while ! pidfile_pid "$HOSTAPD_PID" >/dev/null; do
+		[ "$n" -ge 10 ] && return 1
+		usleep 300000
+		n=$((n + 1))
+	done
+	ip addr add "$AP_IP/$AP_PREFIX" dev "$IFACE" 2>>"$LOG"
+	start_dnsmasq
+	set_mode ap
+	log "热点已开启：$(ap_ssid) $AP_IP"
+	return 0
+}
+
+ap_json() {
+	printf ',"ssid":%s,"ip":"%s"' "$(json_str "$(ap_ssid)")" "$AP_IP"
+}
+
+# ---------------------------------------------------------------- 子命令
+cmd_status() {
+	local mode ssid ip rssi st clients
+	if ! iface_exists; then
+		out_ok ',"mode":"off","ssid":null,"ip":null,"rssi":null,"state":"no-interface"'
+	fi
+	mode=$(current_mode)
+	case "$mode" in
+	ap)
+		clients=$(iw dev "$IFACE" station dump 2>/dev/null | grep -c '^Station')
+		out_ok "$(ap_json),\"rssi\":null,\"mode\":\"ap\",\"clients\":${clients:-0}"
+		;;
+	sta)
+		st=$(wpa_status_field wpa_state)
+		ssid=null
+		if [ "$st" = COMPLETED ]; then
+			ssid=$(wpa status | awk "$AWK_LIB"'/^ssid=/ { print jesc(substr($0, 6)); exit }')
+			[ -n "$ssid" ] || ssid=null
+		fi
+		ip=$(iface_ip)
+		rssi=$(wpa signal_poll | sed -n 's/^RSSI=//p')
+		if [ -z "$rssi" ] && [ "$st" = COMPLETED ]; then
+			rssi=$(iw dev "$IFACE" link 2>/dev/null | awk '$1 == "signal:" { print $2 + 0; exit }')
+		fi
+		case "$rssi" in
+		'' | *[!0-9-]*) rssi=null ;;
+		esac
+		out_ok ",\"mode\":\"sta\",\"ssid\":$ssid,\"ip\":$(json_str_or_null "$ip"),\"rssi\":$rssi,\"state\":$(json_str_or_null "$st")"
+		;;
+	*)
+		out_ok ',"mode":"off","ssid":null,"ip":null,"rssi":null'
+		;;
+	esac
+}
+
+cmd_scan() {
+	local list
+	iface_exists || out_err "没有无线网卡 $IFACE"
+	if list=$(scan_live); then
+		out_ok ",\"networks\":[$list],\"cached\":false"
+	fi
+	if [ -s "$SCAN_CACHE" ]; then
+		out_ok ",\"networks\":[$(cat "$SCAN_CACHE")],\"cached\":true"
+	fi
+	out_err "扫描失败（热点模式下网卡可能不支持扫描）"
+}
+
+cmd_connect() {
+	local ssid=$1 psk=$2 slen plen hex id prev
+	slen=$(byte_len "$ssid")
+	[ "$slen" -ge 1 ] && [ "$slen" -le 32 ] || out_err "SSID 长度必须是 1 到 32 字节"
+	plen=$(byte_len "$psk")
+	if [ "$plen" -ne 0 ]; then
+		if [ "$plen" -eq 64 ] && printf '%s' "$psk" | grep -q '^[0-9a-fA-F]*$'; then
+			:
+		elif [ "$plen" -lt 8 ] || [ "$plen" -gt 63 ]; then
+			out_err "密码长度必须是 8 到 63 个字符"
+		fi
+		printf '%s' "$psk" | grep -q '[[:cntrl:]]' && out_err "密码不能包含控制字符"
+	fi
+	case "$psk" in
+	*"$NL"*) out_err "密码不能包含换行" ;;
+	esac
+	iface_exists || out_err "没有无线网卡 $IFACE"
+	lock_take 10 || out_err "另一个 WiFi 操作还没结束"
+	log "连接 $ssid"
+	if [ "$(current_mode)" != sta ]; then
+		sta_up || { ap_up; out_err "wpa_supplicant 启动失败，已切回热点"; }
+	fi
+	hex=$(hex_of "$ssid")
+	# 删掉同名旧条目和出厂占位条目
+	wpa list_networks | awk "$AWK_LIB"'BEGIN { FS = "\t" } NR > 1 && $1 ~ /^[0-9]+$/ { print $1, hexesc($2) }' |
+		while read -r id prev; do
+			case "$prev" in
+			"$hex" | "$(hex_of "$PLACEHOLDER_SSID")") wpa remove_network "$id" >/dev/null ;;
+			esac
+		done
+	id=$(wpa add_network | tail -n 1)
+	case "$id" in
+	'' | *[!0-9]*)
+		wpa reconfigure >/dev/null
+		ap_up
+		out_err "wpa_cli add_network 失败，已切回热点"
+		;;
+	esac
+	wpa set_network "$id" ssid "$hex" >/dev/null
+	wpa set_network "$id" scan_ssid 1 >/dev/null
+	if [ "$plen" -eq 0 ]; then
+		wpa set_network "$id" key_mgmt NONE >/dev/null
+	elif [ "$plen" -eq 64 ]; then
+		wpa set_network "$id" psk "$psk" >/dev/null
+	else
+		wpa set_network "$id" psk "\"$psk\"" >/dev/null
+	fi
+	if [ "$(wpa select_network "$id")" != OK ]; then
+		wpa reconfigure >/dev/null
+		ap_up
+		out_err "wpa_cli select_network 失败，已切回热点"
+	fi
+	if sta_wait "$TIMEOUT"; then
+		# select_network 会临时禁用其他网络，存盘前恢复，保留多个已知网络
+		wpa enable_network all >/dev/null
+		if [ "$(wpa save_config)" != OK ]; then
+			log "save_config 失败"
+		fi
+		log "已连接 $ssid，地址 $(iface_ip)"
+		out_ok ",\"mode\":\"sta\",\"ssid\":$(json_str "$ssid"),\"ip\":$(json_str_or_null "$(iface_ip)")"
+	fi
+	# 失败：丢掉没存盘的新条目，恢复配置文件里的网络，然后开热点
+	wpa reconfigure >/dev/null
+	ap_up || out_err "连接 $ssid 失败，热点也没能开启"
+	out_err "$TIMEOUT 秒内没有连上 $ssid（密码错误或信号太弱），已切回热点"
+}
+
+cmd_ap() {
+	case "${1:-}" in
+	on)
+		iface_exists || out_err "没有无线网卡 $IFACE"
+		lock_take 10 || out_err "另一个 WiFi 操作还没结束"
+		wpa_alive && scan_refresh_cache
+		ap_up || out_err "hostapd 启动失败"
+		out_ok "$(ap_json)"
+		;;
+	off)
+		iface_exists || out_err "没有无线网卡 $IFACE"
+		[ "$(saved_network_count)" -gt 0 ] || out_err "没有保存的 WiFi，关掉热点就连不上车了。请先配网"
+		lock_take 3 || out_err "另一个 WiFi 操作还没结束"
+		if sta_up && sta_wait "$AP_OFF_TIMEOUT"; then
+			out_ok ",\"mode\":\"sta\",\"ip\":$(json_str_or_null "$(iface_ip)")"
+		fi
+		ap_up
+		out_err "$AP_OFF_TIMEOUT 秒内没有连上已保存的 WiFi，已切回热点"
+		;;
+	*)
+		out_err "用法：foxcar-wifi ap on|off"
+		;;
+	esac
+}
+
+# 开机流程，S98foxcar-net 在后台调用
+cmd_boot() {
+	local n=0
+	mkdir -p "$RUN_DIR"
+	log "开机配网开始"
+	while ! iface_exists; do
+		[ "$n" -ge 90 ] && { log "等了 90 秒还没有 $IFACE，放弃"; exit 1; }
+		sleep 1
+		n=$((n + 1))
+	done
+	# 厂商的 insmod_wifi.sh 加载完驱动约 2 秒后启动 rkwifi_server。等它跑完再接管
+	n=0
+	while [ -n "$(pids_with_arg insmod_wifi.sh)" ] && [ "$n" -lt 30 ]; do
+		sleep 1
+		n=$((n + 1))
+	done
+	n=0
+	while [ -z "$(pids_of rkwifi_server)" ] && [ "$n" -lt 5 ]; do
+		sleep 1
+		n=$((n + 1))
+	done
+	# 热点配置在 /userdata 上；它可能比本脚本晚挂载（RkLunch.sh 里也在等它）
+	n=0
+	while ! grep -q " /userdata " "$PROC/mounts" 2>/dev/null && [ "$n" -lt 15 ]; do
+		sleep 1
+		n=$((n + 1))
+	done
+	lock_take 60 || log "拿不到锁，强行继续"
+	stop_vendor
+	# rkwifi_server 起的 wpa_supplicant 带 -d 调试输出、udhcpc 带 -q，都换成我们自己的
+	stop_sta
+	if [ "$(saved_network_count)" -gt 0 ]; then
+		log "有保存的网络，先试客户端模式"
+		if sta_up && sta_wait "$TIMEOUT"; then
+			log "客户端模式就绪：$(iface_ip)"
+		else
+			log "$TIMEOUT 秒没连上，改开热点"
+			scan_refresh_cache
+			ap_up || log "热点启动失败"
+		fi
+	else
+		log "没有保存的网络，开热点"
+		stop_sta
+		scan_refresh_cache
+		ap_up || log "热点启动失败"
+	fi
+	lock_drop
+	# 常驻看门
+	if ! pidfile_pid "$GUARD_PID" >/dev/null; then
+		"$0" guard </dev/null >/dev/null 2>&1 &
+	fi
+	exit 0
+}
+
+cmd_guard() {
+	local t0 now lost_since=0 mode p
+	mkdir -p "$RUN_DIR"
+	echo $$ >"$GUARD_PID"
+	t0=$(date +%s)
+	while :; do
+		now=$(date +%s)
+		# 开机头两分钟厂商脚本还在跑（S99hciinit 会起 udhcpc），查得勤一些
+		if [ $((now - t0)) -lt 120 ]; then sleep 3; else sleep 10; fi
+		[ "$(cat "$GUARD_PID" 2>/dev/null)" = "$$" ] || exit 0
+		log_rotate
+		lock_take 0 || continue
+		mode=$(cat "$MODE_FILE" 2>/dev/null)
+		stop_vendor
+		case "$mode" in
+		ap)
+			# 热点模式下 wlan0 上不能有 DHCP 客户端，它一启动就会清掉 192.168.4.1
+			kill_named udhcpc "$IFACE"
+			if ! pidfile_pid "$HOSTAPD_PID" >/dev/null; then
+				log "hostapd 不在了，重开热点"
+				ap_up
+			else
+				if ! ip addr show dev "$IFACE" 2>/dev/null | grep -q "inet $AP_IP/"; then
+					# 多半是厂商脚本起的 udhcpc 清掉了地址；dnsmasq 绑定在这个地址上，一起重启
+					log "补回 $AP_IP"
+					ip addr add "$AP_IP/$AP_PREFIX" dev "$IFACE" 2>>"$LOG"
+					kill_pidfile "$DNSMASQ_PID"
+				fi
+				start_dnsmasq
+			fi
+			;;
+		sta)
+			if ! wpa_alive; then
+				log "wpa_supplicant 不在了，重启客户端模式"
+				sta_up
+			fi
+			p=$(pidfile_pid "$DHCP_PID")
+			kill_named udhcpc "$IFACE" "$p"
+			start_dhcp
+			if [ "$STA_FALLBACK" -gt 0 ]; then
+				if [ "$(wpa_status_field wpa_state)" = COMPLETED ]; then
+					lost_since=0
+				elif [ "$lost_since" = 0 ]; then
+					lost_since=$now
+				elif [ $((now - lost_since)) -ge "$STA_FALLBACK" ]; then
+					log "掉线超过 $STA_FALLBACK 秒，改开热点"
+					ap_up
+					lost_since=0
+				fi
+			fi
+			;;
+		esac
+		lock_drop
+	done
+}
+
+cmd_stop() {
+	local p
+	p=$(pidfile_pid "$GUARD_PID") && kill_pid "$p"
+	rm -f "$GUARD_PID"
+	lock_take 10 || true
+	stop_ap
+	stop_sta
+	ip addr flush dev "$IFACE" 2>/dev/null
+	rm -f "$MODE_FILE"
+	out_ok
+}
+
+case "${1:-}" in
+status) cmd_status ;;
+scan) cmd_scan ;;
+connect)
+	[ $# -eq 3 ] || out_err "用法：foxcar-wifi connect <ssid> <psk>"
+	cmd_connect "$2" "$3"
+	;;
+ap) cmd_ap "${2:-}" ;;
+boot) cmd_boot ;;
+guard) cmd_guard ;;
+stop) cmd_stop ;;
+*) out_err "用法：foxcar-wifi status|scan|connect <ssid> <psk>|ap on|off" ;;
+esac

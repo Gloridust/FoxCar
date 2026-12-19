@@ -1,0 +1,433 @@
+#!/bin/sh
+# shellcheck shell=dash
+# foxcar-bt：FoxCar 板端蓝牙手柄管理。
+# 接口约定见 docs/protocol.md「板端脚本」：结果是一行 JSON 打到标准输出，退出码 0 表示成功，
+# 失败时输出 {"ok":false,"error":"..."}，退出码非 0。
+#
+#   foxcar-bt devices            已配对（或正连着）的设备
+#   foxcar-bt scan <seconds>     扫描 1–60 秒，返回这次扫到的设备，信号强的在前
+#   foxcar-bt pair <mac>         扫到该设备后信任、配对、连接；最多阻塞约 40 秒
+#   foxcar-bt remove <mac>       删除配对
+# 耗时上限按 foxcar 守护进程的超时设计（devices 8 秒、scan 40 秒、pair 45 秒、remove 15 秒），
+# scan 的秒数建议 5–20。
+#
+# 每个设备：{"mac","name","paired","connected","trusted","rssi","icon","hid"}，
+# hid 是 "classic"（经典蓝牙 HID，走内核 HIDP）、"le"（低功耗 HOG，走 /dev/uhid）或 null。
+#
+# 用 BlueZ 5.65 的 bluetoothctl 非交互模式，每条命令一个进程。几个要点（都对照过 5.65 源码）：
+# - 非交互模式不注册配对代理。没有代理时 bluetoothd 按 NoInputNoOutput 能力发起配对
+#   （src/device.c pair_device），手柄常用的 Just Works 由内核自动确认，效果等同于
+#   NoInputNoOutput 代理；但“授权服务”请求没有代理会被拒绝，所以先 trust 再 pair，
+#   手柄配对后自己回连 HID 时就不需要授权。
+# - bluetoothd 没运行时 bluetoothctl 会一直等，所以每次调用都加了超时（busybox 没有 timeout）。
+# - 输出不是终端时 bluetoothctl 全缓冲，进程退出前读不到，所以扫描进程到点自己退出后再解析。
+#
+# 可用环境变量覆盖（测试用）：FOXCAR_RUN_DIR FOXCAR_BT_LOG
+
+export LC_ALL=C
+# /etc/default/foxcar 里可以覆盖下面的 FOXCAR_* 设置
+# shellcheck source=/dev/null
+[ -r "${FOXCAR_DEFAULTS:-/etc/default/foxcar}" ] && . "${FOXCAR_DEFAULTS:-/etc/default/foxcar}"
+case ":$PATH:" in
+*:/sbin:*) ;;
+*) PATH=$PATH:/sbin:/usr/sbin ;;
+esac
+
+RUN_DIR=${FOXCAR_RUN_DIR:-/var/run/foxcar}
+LOG=${FOXCAR_BT_LOG:-/var/log/foxcar-bt.log}
+LOCK_DIR=$RUN_DIR/bt.lock
+# 一次扫描最多查询多少个设备的详情（每个约 0.1–0.3 秒）
+MAX_INFO=20
+# pair 的总时长上限（秒），要小于守护进程的 45 秒超时
+PAIR_BUDGET=${FOXCAR_BT_PAIR_BUDGET:-40}
+T0=$(date +%s)
+ESC=$(printf '\033')
+
+# ---------------------------------------------------------------- JSON
+AWK_LIB='
+function _init(i) { for (i = 1; i < 256; i++) _ORD[sprintf("%c", i)] = i; _done = 1 }
+function tobytes(s, b,   i, n) {
+	if (!_done) _init()
+	n = length(s)
+	for (i = 1; i <= n; i++) b[i] = _ORD[substr(s, i, 1)]
+	return n
+}
+function jbytes(b, n,   i, j, c, d, need, cp, ok, out) {
+	out = "\""
+	i = 1
+	while (i <= n) {
+		c = b[i] + 0
+		if (c < 128) {
+			if (c == 34) out = out "\\\""
+			else if (c == 92) out = out "\\\\"
+			else if (c < 32 || c == 127) out = out sprintf("\\u%04x", c)
+			else out = out sprintf("%c", c)
+			i++
+			continue
+		}
+		need = 0
+		if (c >= 194 && c <= 223) { need = 1; cp = c - 192 }
+		else if (c >= 224 && c <= 239) { need = 2; cp = c - 224 }
+		else if (c >= 240 && c <= 244) { need = 3; cp = c - 240 }
+		ok = (need > 0 && i + need <= n)
+		for (j = 1; ok && j <= need; j++) {
+			d = b[i + j] + 0
+			if (d < 128 || d > 191) ok = 0
+			else cp = cp * 64 + d - 128
+		}
+		if (ok && need == 2 && (cp < 2048 || (cp >= 55296 && cp <= 57343))) ok = 0
+		if (ok && need == 3 && (cp < 65536 || cp > 1114111)) ok = 0
+		if (ok) {
+			for (j = 0; j <= need; j++) out = out sprintf("%c", b[i + j])
+			i += need + 1
+		} else {
+			out = out sprintf("%c%c%c", 239, 191, 189)
+			i++
+		}
+	}
+	return out "\""
+}
+function jstr(s,   b, n) { split("", b); n = tobytes(s, b); return jbytes(b, n) }
+'
+
+json_str() {
+	printf '%s' "$1" | od -An -v -tu1 | awk "$AWK_LIB"'
+		BEGIN { split("", B) }
+		{ for (i = 1; i <= NF; i++) B[++N] = $i }
+		END { printf "%s", jbytes(B, N + 0) }'
+}
+
+out_ok() {
+	printf '{"ok":true%s}\n' "${1:-}"
+	exit 0
+}
+
+out_err() {
+	log "失败：$1"
+	printf '{"ok":false,"error":%s}\n' "$(json_str "$1")"
+	exit 1
+}
+
+log() {
+	echo "$(date '+%Y-%m-%d %H:%M:%S') foxcar-bt[$$]: $*" >>"$LOG" 2>/dev/null
+}
+
+# ---------------------------------------------------------------- 工具
+lock_take() {
+	local n=0 p
+	mkdir -p "$RUN_DIR"
+	while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+		p=$(cat "$LOCK_DIR/pid" 2>/dev/null)
+		if [ -n "$p" ] && ! kill -0 "$p" 2>/dev/null; then
+			rm -rf "$LOCK_DIR"
+			continue
+		fi
+		[ "$n" -ge "$1" ] && return 1
+		sleep 1
+		n=$((n + 1))
+	done
+	echo $$ >"$LOCK_DIR/pid"
+	LOCKED=1
+}
+
+# shellcheck disable=SC2329 # 由 trap 调用
+lock_drop() {
+	if [ "${LOCKED:-0}" = 1 ]; then
+		rm -rf "$LOCK_DIR"
+		LOCKED=0
+	fi
+}
+
+# shellcheck disable=SC2329 # 由 trap 调用
+cleanup() {
+	[ -n "${SCAN_PID:-}" ] && kill "$SCAN_PID" 2>/dev/null
+	[ -n "${SCAN_OUT:-}" ] && rm -f "$SCAN_OUT" "$SCAN_OUT.list"
+	lock_drop
+}
+
+trap 'cleanup' EXIT
+trap 'cleanup; exit 1' INT TERM HUP
+
+# 去掉 bluetoothctl 输出里的颜色、回车和 readline 的提示符标记
+clean() {
+	tr -d '\r\001\002' | sed "s/$ESC\[[0-9;]*[A-Za-z]//g"
+}
+
+# 带超时运行，超时返回 124（busybox 没有 timeout）
+run_timeout() {
+	local t=$1 pid n=0
+	shift
+	"$@" &
+	pid=$!
+	while kill -0 "$pid" 2>/dev/null; do
+		if [ "$n" -ge $((t * 5)) ]; then
+			kill "$pid" 2>/dev/null
+			sleep 1
+			kill -9 "$pid" 2>/dev/null
+			wait "$pid" 2>/dev/null
+			return 124
+		fi
+		usleep 200000
+		n=$((n + 1))
+	done
+	wait "$pid"
+}
+
+# bluetoothctl 非交互模式：bt 超时秒数 命令...
+bt() {
+	local t=$1
+	shift
+	run_timeout "$t" bluetoothctl "$@" 2>&1 </dev/null | clean
+}
+
+norm_mac() {
+	local m
+	m=$(printf '%s' "$1" | tr 'abcdef' 'ABCDEF')
+	case "$m" in
+	[0-9A-F][0-9A-F]:[0-9A-F][0-9A-F]:[0-9A-F][0-9A-F]:[0-9A-F][0-9A-F]:[0-9A-F][0-9A-F]:[0-9A-F][0-9A-F])
+		echo "$m"
+		;;
+	*) return 1 ;;
+	esac
+}
+
+# 本次调用还剩多少秒
+left() {
+	echo $((PAIR_BUDGET - $(date +%s) + T0))
+}
+
+# 想用的秒数，但至少给后面的步骤留出 $2 秒
+cap() {
+	local l
+	l=$(($(left) - $2))
+	if [ "$l" -lt "$1" ]; then echo "$l"; else echo "$1"; fi
+}
+
+check_ctrl() {
+	local out
+	out=$(bt 4 show)
+	case "$out" in
+	*"Controller "[0-9A-F][0-9A-F]:*) return 0 ;;
+	*"No default controller"*) out_err "没有蓝牙控制器（hci0 没起来？检查 S99hciinit）" ;;
+	*) out_err "连不上 bluetoothd（检查 S40bluetoothd 是否在运行）" ;;
+	esac
+}
+
+# 设备是否已被 bluetoothd 知道（扫到过或配对过）
+known() {
+	bt 4 info "$1" | grep -q -E "^Device $1( \(|$)"
+}
+
+info_field() { # info 输出 字段名
+	printf '%s\n' "$1" | sed -n "s/^[[:space:]]*$2: //p" | head -n 1
+}
+
+# 若干 MAC 的 info 拼成一个流，每段以 "@@ MAC" 开头
+info_stream() {
+	local m
+	for m in "$@"; do
+		echo "@@ $m"
+		bt 4 info "$m"
+	done
+}
+
+# info 流 -> JSON 设备数组（不含外层），信号强的在前，没有 RSSI 的排后面。
+# 参数（可选）：“MAC RSSI”清单文件，用来补上扫描时记下的 RSSI
+devices_json() {
+	awk -v rf="${1:-}" "$AWK_LIB"'
+		BEGIN { if (rf != "") while ((getline l < rf) > 0) { split(l, a, " "); if (a[2] != "") R[a[1]] = a[2] + 0 } }
+		/^@@ / { flush(); mac = $2; name = ""; alias = ""; icon = ""; rssi = ""; p = c = t = "false"; hid = "null"; ok = 0; next }
+		/^Device [0-9A-F:]+( \(.*\))?$/ { ok = 1; next }
+		{ sub(/^[ \t]+/, "") }
+		/^Name: / { name = substr($0, 7) }
+		/^Alias: / { alias = substr($0, 8) }
+		/^Icon: / { icon = substr($0, 7) }
+		/^RSSI: / { rssi = $2 + 0 }
+		/^Paired: yes/ { p = "true" }
+		/^Connected: yes/ { c = "true" }
+		/^Trusted: yes/ { t = "true" }
+		/^UUID: .*00001124-/ { hid = "\"classic\"" }
+		/^UUID: .*00001812-/ { if (hid == "null") hid = "\"le\"" }
+		function flush(   n) {
+			if (mac == "" || !ok) return
+			# 没有名字的设备 Alias 是 MAC 地址换成横线，不算名字
+			n = (name != "") ? name : alias
+			if (n ~ /^[0-9A-F][0-9A-F](-[0-9A-F][0-9A-F])+$/) n = ""
+			if (rssi == "" && (mac in R)) rssi = R[mac]
+			out[++cnt] = sprintf("{\"mac\":\"%s\",\"name\":%s,\"paired\":%s,\"connected\":%s,\"trusted\":%s,\"rssi\":%s,\"icon\":%s,\"hid\":%s}", \
+				mac, (n == "") ? "null" : jstr(n), p, c, t, (rssi == "") ? "null" : rssi, (icon == "") ? "null" : jstr(icon), hid)
+			r[cnt] = (rssi == "") ? -1000 : rssi
+			mac = ""
+		}
+		END {
+			flush()
+			for (i = 1; i <= cnt; i++) idx[i] = i
+			for (i = 1; i <= cnt; i++)
+				for (j = i + 1; j <= cnt; j++)
+					if (r[idx[j]] > r[idx[i]]) { k = idx[i]; idx[i] = idx[j]; idx[j] = k }
+			for (i = 1; i <= cnt; i++) { printf "%s%s", sep, out[idx[i]]; sep = "," }
+		}'
+}
+
+macs_of() { # bluetoothctl devices 输出 -> MAC 列表
+	sed -n 's/^Device \([0-9A-F:]\{17\}\).*/\1/p'
+}
+
+# ---------------------------------------------------------------- 子命令
+cmd_devices() {
+	local macs
+	check_ctrl
+	macs=$({
+		bt 4 devices Paired
+		bt 4 devices Connected
+	} | macs_of | sort -u)
+	# shellcheck disable=SC2086
+	out_ok ",\"devices\":[$(info_stream $macs | devices_json)]"
+}
+
+# 后台扫描，用于配对前等设备出现。--timeout 让 bluetoothctl 保持运行（否则命令一返回就退出，
+# 扫描随之停止）；用完就杀掉，bluetoothd 看到客户端退出会停止扫描
+scan_start() {
+	bluetoothctl --timeout "$1" scan on </dev/null >/dev/null 2>&1 &
+	SCAN_PID=$!
+}
+
+scan_stop() {
+	if [ -n "${SCAN_PID:-}" ]; then
+		kill "$SCAN_PID" 2>/dev/null
+		wait "$SCAN_PID" 2>/dev/null
+		SCAN_PID=
+	fi
+}
+
+cmd_scan() {
+	local sec=$1 before list
+	case "$sec" in
+	'' | *[!0-9]*) out_err "用法：foxcar-bt scan <1-60 秒>" ;;
+	esac
+	[ "$sec" -ge 1 ] && [ "$sec" -le 60 ] || out_err "扫描时间必须是 1 到 60 秒"
+	check_ctrl
+	lock_take 5 || out_err "另一个蓝牙操作还没结束"
+	bt 4 power on >/dev/null
+	mkdir -p "$RUN_DIR"
+	SCAN_OUT=$RUN_DIR/bt-scan.$$
+	# 扫描前 bluetoothd 已知的设备。bluetoothctl 启动时会把它们都打印成 [NEW]，要和新发现的区分开
+	before=$(bt 4 devices | macs_of | tr '\n' ' ')
+	# 前台扫描 sec 秒，bluetoothctl 到点自己退出（输出这时才写出来）
+	run_timeout $((sec + 15)) bluetoothctl --timeout "$sec" scan on </dev/null >"$SCAN_OUT" 2>&1
+	# 这次扫到的设备：新出现的（[NEW] 且扫描前不认识）和重新收到广播的（[CHG] ... RSSI）。
+	# 输出“MAC RSSI”（RSSI 可能为空），信号强的在前，最多 MAX_INFO 个
+	clean <"$SCAN_OUT" | awk -v before=" $before" '
+		/^\[NEW\] Device [0-9A-F:]+ / || /^\[NEW\] Device [0-9A-F:]+$/ {
+			m = $3
+			if (index(before, " " m " ") == 0) see(m)
+			next
+		}
+		/^\[CHG\] Device [0-9A-F:]+ RSSI: / { see($3); r[$3] = $5 + 0 }
+		function see(m) { if (!(m in seen)) { seen[m] = 1; order[++n] = m } }
+		END {
+			for (i = 1; i <= n; i++) v[i] = (order[i] in r) ? r[order[i]] : -1000
+			for (i = 1; i <= n; i++)
+				for (j = i + 1; j <= n; j++)
+					if (v[j] > v[i]) { t = order[i]; order[i] = order[j]; order[j] = t; t = v[i]; v[i] = v[j]; v[j] = t }
+			for (i = 1; i <= n; i++) print order[i], (order[i] in r) ? r[order[i]] : ""
+		}' | head -n "$MAX_INFO" >"$SCAN_OUT.list"
+	# 扫描停了以后 bluetoothd 会清掉 RSSI，但可连接的设备还会保留约 30 秒（TemporaryTimeout），
+	# 名字、类型等用 info 取，RSSI 用扫描时记下的
+	# shellcheck disable=SC2046
+	list=$(info_stream $(cut -d' ' -f1 "$SCAN_OUT.list") | devices_json "$SCAN_OUT.list")
+	rm -f "$SCAN_OUT.list"
+	out_ok ",\"devices\":[$list]"
+}
+
+cmd_pair() {
+	local mac=$1 info out name connected reason t
+	check_ctrl
+	lock_take 5 || out_err "另一个蓝牙操作还没结束"
+	log "配对 $mac"
+	bt 4 power on >/dev/null
+	if ! known "$mac"; then
+		# 一般网页先 scan 过，设备已经认识；不认识就边扫边等，最多等到只剩 25 秒
+		scan_start 60
+		while ! known "$mac"; do
+			if [ "$(left)" -le 25 ]; then
+				scan_stop
+				out_err "没有扫到 $mac，确认手柄处于配对模式（指示灯快闪）后重试"
+			fi
+			sleep 1
+		done
+	fi
+	# 配对、连接前先停止扫描，扫描会拖慢连接
+	scan_stop
+	info=$(bt 4 info "$mac")
+	if [ "$(info_field "$info" Paired)" != yes ]; then
+		# 先信任：配对完手柄马上回连 HID 时，已信任的设备不用代理授权
+		bt 4 trust "$mac" >/dev/null
+		t=$(cap 25 6)
+		[ "$t" -ge 5 ] || out_err "时间不够了，请重试"
+		out=$(bt "$t" pair "$mac")
+		log "pair: $(printf '%s' "$out" | tr '\n' '|')"
+		case "$out" in
+		*"Pairing successful"* | *AlreadyExists*) ;;
+		*)
+			bt 4 remove "$mac" >/dev/null
+			reason=$(printf '%s\n' "$out" | sed -n 's/.*Failed to pair: //p' | head -n 1)
+			out_err "配对失败：${reason:-超时}（确认手柄处于配对模式）"
+			;;
+		esac
+	fi
+	out=$(bt 4 trust "$mac")
+	case "$out" in
+	*succeeded*) ;;
+	*) log "trust: $(printf '%s' "$out" | tr '\n' '|')" ;;
+	esac
+	# 很多手柄配对后会自己连上来；没连上就主动连一次
+	info=$(bt 4 info "$mac")
+	if [ "$(info_field "$info" Connected)" != yes ]; then
+		t=$(cap 15 2)
+		if [ "$t" -ge 3 ]; then
+			out=$(bt "$t" connect "$mac")
+			log "connect: $(printf '%s' "$out" | tr '\n' '|')"
+		fi
+	fi
+	connected=false
+	while :; do
+		info=$(bt 4 info "$mac")
+		if [ "$(info_field "$info" Connected)" = yes ]; then
+			connected=true
+			break
+		fi
+		[ "$(left)" -gt 2 ] || break
+		sleep 1
+	done
+	name=$(info_field "$info" Name)
+	if [ -n "$name" ]; then name=$(json_str "$name"); else name=null; fi
+	log "配对完成 $mac connected=$connected"
+	out_ok ",\"mac\":\"$mac\",\"name\":$name,\"paired\":true,\"connected\":$connected"
+}
+
+cmd_remove() {
+	local mac=$1 out
+	check_ctrl
+	lock_take 5 || out_err "另一个蓝牙操作还没结束"
+	out=$(bt 8 remove "$mac")
+	case "$out" in
+	*"has been removed"*) log "删除 $mac"; out_ok ",\"mac\":\"$mac\"" ;;
+	*"not available"*) out_err "没有这个设备：$mac" ;;
+	*) out_err "删除失败：$(printf '%s' "$out" | tail -n 1)" ;;
+	esac
+}
+
+case "${1:-}" in
+devices) cmd_devices ;;
+scan)
+	[ $# -eq 2 ] || out_err "用法：foxcar-bt scan <seconds>"
+	cmd_scan "$2"
+	;;
+pair | remove)
+	[ $# -eq 2 ] || out_err "用法：foxcar-bt $1 <mac>"
+	mac=$(norm_mac "$2") || out_err "MAC 地址格式不对：$2"
+	if [ "$1" = pair ]; then cmd_pair "$mac"; else cmd_remove "$mac"; fi
+	;;
+*) out_err "用法：foxcar-bt devices|scan <seconds>|pair <mac>|remove <mac>" ;;
+esac

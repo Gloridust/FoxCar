@@ -1,0 +1,26 @@
+/*
+ * FoxCar 电机 PWM 的动态设备树覆盖层（出厂镜像用）。
+ *
+ * 打开 PWM8_M1（GPIO1_C4，左电机 PWMA）和 PWM9_M1（GPIO1_C5，右电机 PWMB）。两个控制器的
+ * pinctrl-0 在 rv1106-luckfox-pico-ultra-ipc.dtsi 里已经指向 pwm8m1_pins / pwm9m1_pins
+ * （复用功能 3），这里只需要把 status 改成 okay。
+ *
+ * 用法：放到板上 /mnt/cfg/dtbo/foxcar-pins.dts，开机时 S99luckfoxcustomoverlay start 会用板上的
+ * dtc 编译并通过 configfs（/sys/kernel/config/device-tree/overlays/foxcar-pins）加载，不改动 boot 分区。
+ * 板上 dtc 不经过 C 预处理器，所以这里不能用 #include 和宏；出厂 DTB 不一定带 __symbols__，
+ * 所以用 &{/路径} 而不是 &pwm8 这样的标签。
+ *
+ * 小车其余引脚（GPIO1_C0–C3 方向、GPIO1_C6 STBY、GPIO1_D0–D3 编码器）走 GPIO 字符设备，
+ * 不需要设备树改动。出厂设备树里 rgb 节点的 lcd-pins 也包含这些引脚，冲突时的处理见 firmware/dts/README.md。
+ */
+
+/dts-v1/;
+/plugin/;
+
+&{/pwm@ff490000} {
+	status = "okay";
+};
+
+&{/pwm@ff490010} {
+	status = "okay";
+};

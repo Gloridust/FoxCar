@@ -1,0 +1,20 @@
+/*
+ * 关闭 Ultra W 的 RGB 屏接口，释放 lcd-pins 占用的 GPIO1_C0–C7、GPIO1_D0–D3、GPIO2_A0–B1。
+ * 内容和 luckfox-config 里关闭 RGB 时写入 boot 分区的静态覆盖层相同（另外它还关掉 10MB 的 CMA 预留，
+ * 这里不动，摄像头/编码器可能要用）。
+ *
+ * 不要放进 /mnt/cfg/dtbo/ 动态加载：rgb 是 DRM 组件，运行中解绑会拆掉整个显示子系统，厂商没测试过。
+ * 出厂镜像请用 luckfox-config 菜单关闭 RGB（会改写 boot 分区里的设备树，重启生效）；
+ * 自编镜像直接用 foxcar-board.dtsi。这个文件留作对照，也给 check-dtbo.sh 验证合并结果用。
+ */
+
+/dts-v1/;
+/plugin/;
+
+&{/syscon@ff000000/rgb} {
+	status = "disabled";
+};
+
+&{/panel} {
+	status = "disabled";
+};

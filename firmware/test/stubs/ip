@@ -1,0 +1,17 @@
+#!/bin/sh
+# 测试替身：ip（只模拟 wlan0 的一个 IPv4 地址）
+. "$(dirname "$0")/_common.sh"
+case "$*" in
+"addr show dev wlan0")
+	echo "3: wlan0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc pfifo_fast state UP qlen 1000"
+	echo "    link/ether aa:bb:cc:dd:1a:2b brd ff:ff:ff:ff:ff:ff"
+	[ -s "$S/ip" ] && echo "    inet $(cat "$S/ip") brd 192.168.255.255 scope global wlan0"
+	;;
+"addr flush dev wlan0") rm -f "$S/ip" ;;
+"addr add "*" dev wlan0") echo "$3" >"$S/ip" ;;
+"link set wlan0 up" | "link set wlan0 down") ;;
+*)
+	echo "ip stub: unsupported: $*" >&2
+	exit 1
+	;;
+esac

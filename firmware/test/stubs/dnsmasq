@@ -1,0 +1,14 @@
+#!/bin/sh
+# 测试替身：dnsmasq -C CONF -x PIDFILE
+. "$(dirname "$0")/_common.sh"
+conf= pidfile=
+while [ $# -gt 0 ]; do
+	case "$1" in
+	-C) conf=$2; shift ;;
+	-x) pidfile=$2; shift ;;
+	esac
+	shift
+done
+cp "$conf" "$S/dnsmasq.conf.used"
+spawn "$pidfile" >/dev/null
+exit 0

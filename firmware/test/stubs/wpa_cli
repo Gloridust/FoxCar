@@ -1,0 +1,87 @@
+#!/bin/sh
+# 测试替身：wpa_cli -p DIR -i IFACE 命令 参数...
+. "$(dirname "$0")/_common.sh"
+while [ $# -gt 0 ]; do
+	case "$1" in
+	-p | -i) shift 2 ;;
+	*) break ;;
+	esac
+done
+if ! { [ -f "$S/wpa.pid" ] && kill -0 "$(cat "$S/wpa.pid")" 2>/dev/null; }; then
+	echo "Failed to connect to non-global ctrl_ifname: wlan0  error: No such file or directory"
+	exit 255
+fi
+cmd=$1
+shift
+case "$cmd" in
+ping) echo PONG ;;
+status)
+	if [ -f "$S/wpa.connected" ]; then
+		echo "bssid=aa:bb:cc:00:00:04"
+		echo "freq=2437"
+		echo "ssid=$(hex_to_wpa "$(cat "$S/wpa.ssid_hex")")"
+		echo "id=0"
+		echo "mode=station"
+		echo "pairwise_cipher=CCMP"
+		echo "key_mgmt=WPA2-PSK"
+		echo "wpa_state=COMPLETED"
+		echo "address=aa:bb:cc:dd:1a:2b"
+	else
+		echo "wpa_state=SCANNING"
+		echo "address=aa:bb:cc:dd:1a:2b"
+	fi
+	;;
+scan) echo OK ;;
+scan_results) cat "$FIXTURES/wpa_scan_results.txt" ;;
+signal_poll)
+	if [ -f "$S/wpa.connected" ]; then
+		printf 'RSSI=-52\nLINKSPEED=72\nNOISE=9999\nFREQUENCY=2437\n'
+	else
+		echo FAIL
+	fi
+	;;
+list_networks)
+	echo "network id / ssid / bssid / flags"
+	[ -f "$S/networks" ] && while read -r id hex; do
+		printf '%s\t%s\tany\t\n' "$id" "$(hex_to_wpa "$hex")"
+	done <"$S/networks"
+	;;
+add_network)
+	n=$(cat "$S/next_id" 2>/dev/null || echo 1)
+	echo $((n + 1)) >"$S/next_id"
+	echo "$n"
+	;;
+set_network)
+	echo "$2 $3" >>"$S/net.$1"
+	[ "$2" = ssid ] && echo "$1 $3" >>"$S/networks"
+	echo OK
+	;;
+select_network)
+	hex=$(sed -n 's/^ssid //p' "$S/net.$1" | tail -n 1)
+	psk=$(sed -n 's/^psk //p' "$S/net.$1" | tail -n 1)
+	if [ -f "$S/connect_ok" ] && [ "$psk" = "$(cat "$S/connect_ok")" ]; then
+		echo 1 >"$S/wpa.connected"
+		echo "$hex" >"$S/wpa.ssid_hex"
+		echo "192.168.1.50/24" >"$S/ip"
+	else
+		rm -f "$S/wpa.connected"
+	fi
+	echo OK
+	;;
+enable_network | reconfigure | remove_network) echo OK ;;
+save_config)
+	# 把“连上”的网络写进配置文件，模拟 update_config=1
+	conf=$(cat "$S/wpa.conf.path")
+	printf '\nnetwork={\n\tssid=%s\n\tscan_ssid=1\n}\n' "$(cat "$S/wpa.ssid_hex")" >>"$conf"
+	echo OK
+	;;
+terminate)
+	kill "$(cat "$S/wpa.pid")" 2>/dev/null
+	rm -f "$S/wpa.pid" "$S/wpa.connected"
+	echo OK
+	;;
+*)
+	echo "UNKNOWN COMMAND"
+	exit 1
+	;;
+esac

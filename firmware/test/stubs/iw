@@ -1,0 +1,14 @@
+#!/bin/sh
+# 测试替身：iw dev wlan0 scan|station dump|link
+. "$(dirname "$0")/_common.sh"
+case "$*" in
+"dev wlan0 scan" | "dev wlan0 scan ap-force")
+	[ -f "$S/iw_scan_fail" ] && { echo "command failed: Operation not supported (-95)" >&2; exit 161; }
+	cat "$FIXTURES/iw_scan.txt"
+	;;
+"dev wlan0 station dump")
+	printf 'Station 3c:22:fb:00:00:01 (on wlan0)\n\tinactive time:\t120 ms\nStation 3c:22:fb:00:00:02 (on wlan0)\n\tinactive time:\t40 ms\n'
+	;;
+"dev wlan0 link") printf 'Connected to aa:bb:cc:00:00:04 (on wlan0)\n\tsignal: -55 dBm\n' ;;
+*) exit 1 ;;
+esac

@@ -1,0 +1,11 @@
+bssid / frequency / signal level / flags / ssid
+aa:bb:cc:00:00:01	2437	-52	[WPA2-PSK-CCMP][ESS]	Home
+aa:bb:cc:00:00:02	2412	-70	[WPA2-PSK-CCMP][ESS]	Home
+aa:bb:cc:00:00:03	2462	-61	[ESS]	Cafe Free
+aa:bb:cc:00:00:04	5180	-48	[WPA2-PSK-CCMP][ESS]	\xe4\xbd\xa0\xe5\xa5\xbd
+aa:bb:cc:00:00:05	2437	-80	[WPA-PSK-TKIP][ESS]	Quote\"Back\\slash
+aa:bb:cc:00:00:06	2437	-75	[WPA2-PSK-CCMP][ESS]	Tab\tName
+aa:bb:cc:00:00:07	2437	-66	[WPA2-PSK-CCMP][ESS]	
+aa:bb:cc:00:00:08	2437	-90	[WEP][ESS]	bad\xff\xfeutf8
+aa:bb:cc:00:00:09	2437	-58	[SAE][ESS]	smile\xf0\x9f\x98\x80
+aa:bb:cc:00:00:0a	2437	-77	[WPA2-PSK-CCMP][ESS]	\x00\x00\x00\x00

@@ -1,0 +1,242 @@
+#!/bin/sh
+# S99foxcar：启动 FoxCar 板端守护进程 /usr/bin/foxcar --config /etc/foxcar.conf。
+#
+#   start    在后台起一个看护进程后立即返回（不拖慢开机）
+#   stop     给守护进程发 SIGTERM（看护进程转发），最多等 10 秒，之后 SIGKILL；
+#            最后执行 foxcar --safe-stop 关电机
+#   restart / status
+#
+# 看护进程：
+# - 首次启动前先等厂商 RkLunch.sh 的后台部分跑完（它加载摄像头、NPU、rockit 驱动，最后启动 rkipc），
+#   否则守护进程可能先打开摄像头，rkipc 随后再启动来抢。也等设备树覆盖层里的两个 PWM 控制器出现
+#   （S99luckfoxcustomoverlay 排在本脚本之后），都最多等 FOXCAR_WAIT_SECS 秒。
+# - 只结束 rkipc 进程（按 /proc/PID/comm），不调用 RkLunch-stop.sh（它还会 killall udhcpc）。
+#   守护进程打开摄像头前自己也会结束 rkipc，这里提前做是为了尽早释放内存。
+# - 守护进程不管因为什么退出（包括 kill -9、OOM），都先执行 foxcar --safe-stop：sysfs PWM 的占空比
+#   在进程死后仍然保持，必须清零并把 STBY 拉低，否则小车会按最后的速度一直跑。然后自动重启，
+#   间隔 1、2、4…最多 60 秒；连续运行超过 60 秒后间隔复位。
+# - 守护进程链接 /oem/usr/lib 下的 librknnmrt、librockit、librockchip_mpp、librkaiq、librga，
+#   所以带 LD_LIBRARY_PATH=/oem/usr/lib 启动。
+# - 录制数据默认在 /opt/foxcar/data（系统分区，空间大；/userdata 只有 256MB），启动前确保目录存在。
+# - 输出追加到 /var/log/foxcar.log，超过 FOXCAR_LOG_KB 就转存为 foxcar.log.1（只留一份）。
+#
+# 可在 /etc/default/foxcar 里改：FOXCAR_ENABLE FOXCAR_ARGS FOXCAR_STOP_RKIPC FOXCAR_WAIT_SECS
+#   FOXCAR_WAIT_PATHS FOXCAR_LOG FOXCAR_LOG_KB
+
+DAEMON=/usr/bin/foxcar
+CONF=/etc/foxcar.conf
+RUN=/var/run/foxcar
+
+FOXCAR_ENABLE=1
+FOXCAR_ARGS=
+FOXCAR_STOP_RKIPC=1
+FOXCAR_WAIT_SECS=60
+FOXCAR_WAIT_PATHS="/sys/devices/platform/ff490000.pwm /sys/devices/platform/ff490010.pwm"
+FOXCAR_LOG=/var/log/foxcar.log
+FOXCAR_LOG_KB=512
+FOXCAR_LIB_PATH=/oem/usr/lib
+FOXCAR_DATA_DIR=/opt/foxcar/data
+# shellcheck source=/dev/null
+[ -r "${FOXCAR_DEFAULTS:-/etc/default/foxcar}" ] && . "${FOXCAR_DEFAULTS:-/etc/default/foxcar}"
+LOG=$FOXCAR_LOG
+SUP_PID=$RUN/supervise.pid
+CHILD_PID=$RUN/foxcar.pid
+case ":${LD_LIBRARY_PATH:-}:" in
+*":$FOXCAR_LIB_PATH:"*) ;;
+*) export LD_LIBRARY_PATH="$FOXCAR_LIB_PATH${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ;;
+esac
+
+note() {
+	echo "$(date '+%Y-%m-%d %H:%M:%S') [S99foxcar] $*" >>"$LOG"
+}
+
+alive() {
+	[ -n "${1:-}" ] && kill -0 "$1" 2>/dev/null
+}
+
+rotate_log() {
+	if [ -n "$(find "$LOG" -size +"${FOXCAR_LOG_KB}"k 2>/dev/null)" ]; then
+		# 复制后清空：守护进程以追加方式写，清空后从头继续写
+		cp -f "$LOG" "$LOG.1" && : >"$LOG"
+	fi
+}
+
+# 有没有命令行里含某个字符串的进程（不算自己）
+has_proc() {
+	local d
+	for d in /proc/[0-9]*; do
+		[ "${d##*/}" = "$$" ] && continue
+		tr '\0' ' ' 2>/dev/null <"$d/cmdline" | grep -q -- "$1" && return 0
+	done
+	return 1
+}
+
+stop_rkipc() {
+	local d c n=0 found=
+	for d in /proc/[0-9]*; do
+		c=
+		read -r c 2>/dev/null <"$d/comm"
+		if [ "$c" = rkipc ]; then
+			kill -TERM "${d##*/}" 2>/dev/null
+			found="$found ${d##*/}"
+		fi
+	done
+	[ -n "$found" ] || return 0
+	note "结束 rkipc（pid$found）"
+	for d in $found; do
+		while alive "$d" && [ "$n" -lt 30 ]; do
+			usleep 100000
+			n=$((n + 1))
+		done
+		kill -KILL "$d" 2>/dev/null
+	done
+}
+
+# 可被 SIGTERM 打断的 sleep
+nap() {
+	sleep "$1" &
+	wait $!
+}
+
+# 关电机：PWM 占空比清零、STBY 拉低。最多给它 5 秒
+safe_stop() {
+	local p n=0
+	[ -x "$DAEMON" ] || return 0
+	"$DAEMON" --safe-stop --config "$CONF" </dev/null >>"$LOG" 2>&1 &
+	p=$!
+	while alive "$p" && [ "$n" -lt 50 ]; do
+		usleep 100000
+		n=$((n + 1))
+	done
+	if alive "$p"; then
+		kill -KILL "$p" 2>/dev/null
+		note "foxcar --safe-stop 超时"
+	fi
+	wait "$p" 2>/dev/null
+}
+
+prestart_wait() {
+	local n=0 p
+	while has_proc RkLunch.sh && [ "$n" -lt "$FOXCAR_WAIT_SECS" ]; do
+		nap 1
+		[ "$stopping" = 1 ] && return
+		n=$((n + 1))
+	done
+	for p in $FOXCAR_WAIT_PATHS; do
+		while [ ! -e "$p" ] && [ "$n" -lt "$FOXCAR_WAIT_SECS" ]; do
+			nap 1
+			[ "$stopping" = 1 ] && return
+			n=$((n + 1))
+		done
+		[ -e "$p" ] || note "等不到 $p（设备树覆盖层没加载？），照常启动"
+	done
+	[ "$n" -gt 0 ] && note "启动前等待了 $n 秒"
+}
+
+supervise() {
+	local delay=1 t rc
+	mkdir -p "$RUN" "$(dirname "$LOG")"
+	echo $$ >"$SUP_PID"
+	stopping=0
+	child=
+	trap 'stopping=1; alive "$child" && kill -TERM "$child"' TERM INT HUP
+	prestart_wait
+	while [ "$stopping" = 0 ]; do
+		rotate_log
+		[ "$FOXCAR_STOP_RKIPC" = 1 ] && stop_rkipc
+		note "启动 $DAEMON --config $CONF $FOXCAR_ARGS"
+		# shellcheck disable=SC2086
+		"$DAEMON" --config "$CONF" $FOXCAR_ARGS </dev/null >>"$LOG" 2>&1 &
+		child=$!
+		echo "$child" >"$CHILD_PID"
+		t=0
+		while alive "$child"; do
+			nap 1
+			t=$((t + 1))
+			[ $((t % 10)) -eq 0 ] && rotate_log
+		done
+		wait "$child" 2>/dev/null
+		rc=$?
+		child=
+		rm -f "$CHILD_PID"
+		safe_stop
+		[ "$stopping" = 1 ] && break
+		[ "$t" -ge 60 ] && delay=1
+		note "foxcar 退出（状态 $rc，运行约 $t 秒），$delay 秒后重启"
+		nap "$delay"
+		delay=$((delay * 2))
+		[ "$delay" -gt 60 ] && delay=60
+	done
+	note "看护进程退出"
+	rm -f "$SUP_PID"
+	exit 0
+}
+
+start() {
+	[ "$FOXCAR_ENABLE" = 1 ] || exit 0
+	printf 'Starting foxcar: '
+	if [ ! -x "$DAEMON" ]; then
+		echo "未安装 $DAEMON，跳过"
+		return 0
+	fi
+	if alive "$(cat "$SUP_PID" 2>/dev/null)"; then
+		echo "已在运行"
+		return 0
+	fi
+	mkdir -p "$RUN" "$FOXCAR_DATA_DIR"
+	setsid "$0" supervise </dev/null >/dev/null 2>&1 &
+	echo "OK"
+}
+
+stop() {
+	local sp cp n=0
+	printf 'Stopping foxcar: '
+	sp=$(cat "$SUP_PID" 2>/dev/null)
+	cp=$(cat "$CHILD_PID" 2>/dev/null)
+	if alive "$sp"; then
+		kill -TERM "$sp"
+	elif alive "$cp"; then
+		kill -TERM "$cp"
+	else
+		echo "没有运行"
+		safe_stop
+		return 0
+	fi
+	while { alive "$sp" || alive "$cp"; } && [ "$n" -lt 100 ]; do
+		usleep 100000
+		n=$((n + 1))
+	done
+	if alive "$cp" || alive "$sp"; then
+		kill -KILL "$cp" "$sp" 2>/dev/null
+		echo "超时，已强制结束"
+	else
+		echo "OK"
+	fi
+	rm -f "$SUP_PID" "$CHILD_PID"
+	# 看护进程退出前已经执行过；被强制结束时它来不及，这里再执行一次（重复执行无害）
+	safe_stop
+}
+
+case "$1" in
+start) start ;;
+stop) stop ;;
+restart)
+	stop
+	start
+	;;
+status)
+	if alive "$(cat "$CHILD_PID" 2>/dev/null)"; then
+		echo "foxcar 正在运行（pid $(cat "$CHILD_PID")）"
+	elif alive "$(cat "$SUP_PID" 2>/dev/null)"; then
+		echo "foxcar 未运行，看护进程在等待或重启中"
+	else
+		echo "foxcar 未运行"
+		exit 1
+	fi
+	;;
+supervise) supervise ;;
+*)
+	echo "Usage: $0 {start|stop|restart|status}"
+	exit 1
+	;;
+esac

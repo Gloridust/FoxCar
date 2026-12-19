@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * FoxCar 自编镜像的板级设备树补充，由 firmware/apply-sdk.sh 复制到
+ * sysdrv/source/kernel/arch/arm/boot/dts/，并在 rv1106g-luckfox-pico-ultra.dts 末尾 #include。
+ *
+ * - PWM8_M1（GPIO1_C4）/ PWM9_M1（GPIO1_C5）：左右电机 PWM。pinctrl-0 已在
+ *   rv1106-luckfox-pico-ultra-ipc.dtsi 里设成 m1 引脚，这里只打开。
+ * - 关闭 RGB 屏接口和面板：rgb 的 lcd-pins 占用了小车的全部 GPIO（GPIO1_C0–C7、D0–D3）。
+ *   守护进程用 GPIO 字符设备控制方向、STBY、读编码器，不需要再声明 gpio 节点。
+ */
+
+&pwm8 {
+	status = "okay";
+};
+
+&pwm9 {
+	status = "okay";
+};
+
+&rgb {
+	status = "disabled";
+};
+
+&panel {
+	status = "disabled";
+};

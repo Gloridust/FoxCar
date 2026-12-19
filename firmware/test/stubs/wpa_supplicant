@@ -1,0 +1,21 @@
+#!/bin/sh
+# 测试替身：wpa_supplicant -B -D nl80211 -i wlan0 -c CONF -P PIDFILE
+. "$(dirname "$0")/_common.sh"
+pidfile= conf=
+while [ $# -gt 0 ]; do
+	case "$1" in
+	-P) pidfile=$2; shift ;;
+	-c) conf=$2; shift ;;
+	esac
+	shift
+done
+[ -f "$S/wpa_fail" ] && { echo "wpa_supplicant: init failed"; exit 1; }
+spawn "$pidfile" >"$S/wpa.pid"
+echo "$conf" >"$S/wpa.conf.path"
+# 有已保存网络且 autoconnect 打开时模拟自动连上
+if [ -f "$S/autoconnect" ]; then
+	echo 1 >"$S/wpa.connected"
+	cat "$S/autoconnect" >"$S/wpa.ssid_hex"
+	echo "192.168.1.50/24" >"$S/ip"
+fi
+exit 0

@@ -1,0 +1,41 @@
+#!/bin/sh
+# S98foxcar-net：开机配网。
+# 有保存的 WiFi（/data/wpa_supplicant.conf 里有真实网络）就以客户端模式连接，30 秒连不上，
+# 或者根本没有保存的网络，就开热点 FoxCar-XXXX（192.168.4.1，密码见 /userdata/foxcar/ap.conf）。
+# 具体流程在 foxcar-wifi boot 里：等 wlan0 出现、等厂商 insmod_wifi.sh 跑完后停掉 rkwifi_server，
+# 然后常驻一个看门进程（foxcar-wifi guard），清理厂商脚本（S99hciinit 等）在热点模式下起的 udhcpc。
+# 在后台运行，不拖慢开机。
+#
+# /etc/default/foxcar 里写 FOXCAR_NET=0 可停用，恢复厂商行为（rkwifi_server 管 WiFi）。
+
+FOXCAR_NET=1
+# shellcheck source=/dev/null
+[ -r "${FOXCAR_DEFAULTS:-/etc/default/foxcar}" ] && . "${FOXCAR_DEFAULTS:-/etc/default/foxcar}"
+
+WIFI=/usr/bin/foxcar-wifi
+
+case "$1" in
+start)
+	[ "$FOXCAR_NET" = 1 ] || exit 0
+	[ -x "$WIFI" ] || exit 0
+	printf 'Starting foxcar-net: '
+	setsid "$WIFI" boot </dev/null >/dev/null 2>&1 &
+	echo "OK"
+	;;
+stop)
+	printf 'Stopping foxcar-net: '
+	"$WIFI" stop >/dev/null 2>&1
+	echo "OK"
+	;;
+restart)
+	"$0" stop
+	"$0" start
+	;;
+status)
+	"$WIFI" status
+	;;
+*)
+	echo "Usage: $0 {start|stop|restart|status}"
+	exit 1
+	;;
+esac

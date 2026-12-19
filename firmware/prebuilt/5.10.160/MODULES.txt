@@ -1,0 +1,14 @@
+模块               大小   vermagic                           depends
+af_alg.ko            17436    5.10.160 mod_unload ARMv7 thumb2 p2v8  
+algif_hash.ko        8660     5.10.160 mod_unload ARMv7 thumb2 p2v8  af_alg
+algif_skcipher.ko    8068     5.10.160 mod_unload ARMv7 thumb2 p2v8  af_alg
+hid-generic.ko       4948     5.10.160 mod_unload ARMv7 thumb2 p2v8  hid
+hid-microsoft.ko     9168     5.10.160 mod_unload ARMv7 thumb2 p2v8  hid,ff-memless
+hid-nintendo.ko      10124    5.10.160 mod_unload ARMv7 thumb2 p2v8  hid
+hid.ko               99884    5.10.160 mod_unload ARMv7 thumb2 p2v8  
+uhid.ko              10952    5.10.160 mod_unload ARMv7 thumb2 p2v8  hid
+usbhid.ko            21680    5.10.160 mod_unload ARMv7 thumb2 p2v8  hid
+ff-memless.ko        7268     5.10.160 mod_unload ARMv7 thumb2 p2v8  
+joydev.ko            14024    5.10.160 mod_unload ARMv7 thumb2 p2v8  
+xpad.ko              33204    5.10.160 mod_unload ARMv7 thumb2 p2v8  ff-memless
+hidp.ko              19856    5.10.160 mod_unload ARMv7 thumb2 p2v8  hid

@@ -1,0 +1,12 @@
+#!/bin/sh
+# 测试替身：udhcpc -i wlan0 -b ... -p PIDFILE（地址由 wpa_cli 替身在“连上”时写入）
+. "$(dirname "$0")/_common.sh"
+pidfile=
+while [ $# -gt 0 ]; do
+	case "$1" in
+	-p) pidfile=$2; shift ;;
+	esac
+	shift
+done
+spawn "$pidfile" >/dev/null
+exit 0

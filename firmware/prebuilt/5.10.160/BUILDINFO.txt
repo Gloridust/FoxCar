@@ -1,0 +1,10 @@
+source: luckfox-pico SDK e2b0ffa22eb7cf158988d241b967a5583942d2ce sysdrv/source/kernel
+config: luckfox_rv1106_linux_defconfig + rv1106-bt.config + firmware/kernel/stock-board.config + firmware/kernel/foxcar-modules.config
+toolchain: arm-rockchip830-linux-uclibcgnueabihf-gcc (crosstool-NG 1.24.0) 8.3.0
+kernel: 5.10.160
+vermagic: 5.10.160 mod_unload ARMv7 thumb2 p2v8 
+CONFIG_MODVERSIONS: n
+System.map sha256 (stock == foxcar-modules): 8b2c38007a00d5a2f59d5229fdd7ab4ed5681f01a9441bded74de354bfe69987
+vmlinux.symvers sha256 (stock == foxcar-modules): 06ad9595d0d158f61f3be04b47b84424fc30b718803844e3e1f117c614ac0f53
+kernel fingerprint (kernel.expect): _stext b00081c0 crypto_alloc_shash b014d128 input_register_device b02c41bc hci_register_dev b03a897c _etext b03f06f0 symbols 36703 sha256 6c36a77a2576941a08d4ff3850a03582f13924bbe523794357172a2d9f4b0b87 code_size 0x5fb000 data_size 0x878a0 
+board /proc/kallsyms: identical (36703 symbols)

@@ -1,0 +1,135 @@
+#!/bin/sh
+# 测试替身：bluetoothctl [--timeout N] 命令 参数...（BlueZ 5.65 非交互模式的输出格式）
+# 设备状态在 $STUB/bt/<MAC>/：known name icon rssi uuids paired trusted connected
+#   discover   扫描时被“发现”（变成 known 并打印 [NEW]）
+#   reseen     扫描前就认识、扫描时又收到广播（打印 [CHG] ... RSSI）
+#   pair_fail  pair 失败
+. "$(dirname "$0")/_common.sh"
+B=$S/bt
+ESC=$(printf '\033')
+SOH=$(printf '\001')
+STX=$(printf '\002')
+NEW="[${SOH}${ESC}[0;92m${STX}NEW${SOH}${ESC}[0m${STX}]"
+CHG="[${SOH}${ESC}[0;93m${STX}CHG${SOH}${ESC}[0m${STX}]"
+timeout=0
+if [ "$1" = "--timeout" ]; then
+	timeout=$2
+	shift 2
+fi
+if [ -f "$S/bt_down" ]; then
+	echo "Waiting to connect to bluetoothd..."
+	exec sleep 1000
+fi
+alias_of() {
+	if [ -f "$B/$1/name" ]; then cat "$B/$1/name"; else echo "$1" | tr : -; fi
+}
+cmd=$1
+shift
+case "$cmd" in
+show)
+	printf 'Controller 00:1A:7D:DA:71:13 (public)\n\tName: foxcar\n\tAlias: foxcar\n\tPowered: yes\n\tDiscoverable: no\n'
+	;;
+power) echo "Changing power $1 succeeded" ;;
+devices)
+	for d in "$B"/*; do
+		m=${d##*/}
+		[ -f "$d/known" ] || continue
+		case "${1:-}" in
+		Paired) [ -f "$d/paired" ] || continue ;;
+		Connected) [ -f "$d/connected" ] || continue ;;
+		esac
+		echo "Device $m $(alias_of "$m")"
+	done
+	;;
+info)
+	d=$B/$1
+	if [ ! -f "$d/known" ]; then
+		echo "Device $1 not available"
+		exit 1
+	fi
+	echo "Device $1 (public)"
+	[ -f "$d/name" ] && printf '\tName: %s\n' "$(cat "$d/name")"
+	printf '\tAlias: %s\n' "$(alias_of "$1")"
+	printf '\tClass: 0x00002508\n'
+	[ -f "$d/icon" ] && printf '\tIcon: %s\n' "$(cat "$d/icon")"
+	printf '\tPaired: %s\n' "$([ -f "$d/paired" ] && echo yes || echo no)"
+	printf '\tTrusted: %s\n' "$([ -f "$d/trusted" ] && echo yes || echo no)"
+	printf '\tBlocked: no\n'
+	printf '\tConnected: %s\n' "$([ -f "$d/connected" ] && echo yes || echo no)"
+	printf '\tLegacyPairing: no\n'
+	[ -f "$d/uuids" ] && cat "$d/uuids"
+	[ -f "$d/rssi" ] && [ -f "$S/scanning" ] && printf '\tRSSI: %s\n' "$(cat "$d/rssi")"
+	;;
+scan)
+	# 启动时 bluetoothctl 把已知设备都打印成 [NEW]
+	for d in "$B"/*; do
+		[ -f "$d/known" ] && printf '%s Device %s %s\r\n' "$NEW" "${d##*/}" "$(alias_of "${d##*/}")"
+	done
+	echo "Discovery started"
+	printf '%s Controller 00:1A:7D:DA:71:13 Discovering: yes\n' "$CHG"
+	touch "$S/scanning"
+	for d in "$B"/*; do
+		m=${d##*/}
+		if [ -f "$d/discover" ] && [ ! -f "$d/known" ]; then
+			touch "$d/known"
+			printf '%s Device %s %s\n' "$NEW" "$m" "$(alias_of "$m")"
+			[ -f "$d/rssi_change" ] && printf '%s Device %s RSSI: %s\n' "$CHG" "$m" "$(cat "$d/rssi_change")"
+		elif [ -f "$d/reseen" ]; then
+			printf '%s Device %s RSSI: %s\n' "$CHG" "$m" "$(cat "$d/rssi")"
+			printf '%s Device %s ManufacturerData Key: 0x0006\n' "$CHG" "$m"
+		fi
+	done
+	[ "$timeout" -gt 0 ] || timeout=100000
+	# 被 kill 时也要停止“扫描”（真实的 bluetoothd 在客户端退出时停止扫描、清掉 RSSI）
+	trap 'rm -f "$S/scanning"; kill "$sp" 2>/dev/null; exit 0' TERM INT
+	sleep "$timeout" &
+	sp=$!
+	wait "$sp"
+	rm -f "$S/scanning"
+	printf '%s Controller 00:1A:7D:DA:71:13 Discovering: no\n' "$CHG"
+	;;
+trust)
+	if [ -f "$B/$1/known" ]; then
+		touch "$B/$1/trusted"
+		echo "Changing $1 trust succeeded"
+	else
+		echo "Device $1 not available"
+	fi
+	;;
+pair)
+	echo "Attempting to pair with $1"
+	if [ ! -f "$B/$1/known" ]; then
+		echo "Device $1 not available"
+	elif [ -f "$B/$1/pair_fail" ]; then
+		printf '%s Device %s Connected: yes\n' "$CHG" "$1"
+		printf '%s Device %s Connected: no\n' "$CHG" "$1"
+		echo "Failed to pair: org.bluez.Error.AuthenticationFailed"
+	else
+		touch "$B/$1/paired"
+		printf '%s Device %s Connected: yes\n' "$CHG" "$1"
+		printf '%s Device %s Paired: yes\n' "$CHG" "$1"
+		echo "Pairing successful"
+	fi
+	;;
+connect)
+	echo "Attempting to connect to $1"
+	if [ -f "$B/$1/paired" ]; then
+		touch "$B/$1/connected"
+		echo "Connection successful"
+	else
+		echo "Failed to connect: org.bluez.Error.Failed"
+	fi
+	;;
+remove)
+	if [ -f "$B/$1/known" ]; then
+		rm -rf "${B:?}/$1"
+		echo "Device has been removed"
+	else
+		echo "Device $1 not available"
+	fi
+	;;
+*)
+	echo "Invalid command in menu main: $cmd"
+	exit 1
+	;;
+esac

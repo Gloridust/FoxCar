@@ -1,0 +1,42 @@
+# FoxCar 板端脚本的设置，被 S35foxcar-modules、S98foxcar-net、S99foxcar、foxcar-wifi、foxcar-bt 读取。
+# 下面都是默认值，去掉行首 # 再改。改完重启对应服务，例如 /etc/init.d/S99foxcar restart。
+
+# ---- S99foxcar：守护进程 ----
+# 0 = 开机不启动 foxcar
+#FOXCAR_ENABLE=1
+# 额外的命令行参数
+#FOXCAR_ARGS=
+# 启动前结束 rkipc（它占用摄像头）。只结束 rkipc，不调用 RkLunch-stop.sh
+#FOXCAR_STOP_RKIPC=1
+# 首次启动前最多等多少秒（等 RkLunch.sh 跑完、等 PWM 设备出现）
+#FOXCAR_WAIT_SECS=60
+#FOXCAR_WAIT_PATHS="/sys/devices/platform/ff490000.pwm /sys/devices/platform/ff490010.pwm"
+#FOXCAR_LOG=/var/log/foxcar.log
+#FOXCAR_LOG_KB=512
+# foxcar 链接的 RKNN/rockit/MPP/rkaiq/RGA 库所在目录（加到 LD_LIBRARY_PATH 前面）
+#FOXCAR_LIB_PATH=/oem/usr/lib
+# 启动前确保存在的录制目录（和 /etc/foxcar.conf 里的 data_dir 一致）
+#FOXCAR_DATA_DIR=/opt/foxcar/data
+
+# ---- S35foxcar-modules：内核模块 ----
+# 额外加载的模块（/oem/usr/ko/foxcar/ 下的文件名，不带 .ko）
+#FOXCAR_MODULES_EXTRA="hid-nintendo"
+# 1 = 所有手柄都交给 hid-generic（hid.ko ignore_special_drivers=1），专用驱动出问题时的兜底
+#FOXCAR_HID_IGNORE_SPECIAL=0
+# 0 = 不关 L2CAP ERTM
+#FOXCAR_DISABLE_ERTM=1
+
+# ---- S98foxcar-net / foxcar-wifi：配网 ----
+# 0 = 不接管 WiFi，保持厂商的 rkwifi_server
+#FOXCAR_NET=1
+# connect 等待关联和 DHCP 的秒数
+#FOXCAR_WIFI_TIMEOUT=30
+# ap off 等待的秒数（要在守护进程的 30 秒超时内返回）
+#FOXCAR_WIFI_AP_OFF_TIMEOUT=18
+# 客户端模式掉线超过这么多秒自动开热点，0 = 不自动（一直等原网络恢复）
+#FOXCAR_WIFI_STA_FALLBACK=0
+# 热点的名称、密码、信道在 /userdata/foxcar/ap.conf（首次开热点时生成）
+
+# ---- foxcar-bt ----
+# pair 的总时长上限（秒），要小于守护进程的 45 秒超时
+#FOXCAR_BT_PAIR_BUDGET=40

@@ -1,0 +1,14 @@
+#!/bin/sh
+# 测试替身：hostapd -B -P PIDFILE CONF
+. "$(dirname "$0")/_common.sh"
+pidfile=
+while [ $# -gt 1 ]; do
+	case "$1" in
+	-P) pidfile=$2; shift ;;
+	esac
+	shift
+done
+[ -f "$S/hostapd_fail" ] && { echo "Could not set channel for kernel driver"; exit 1; }
+cp "$1" "$S/hostapd.conf.used"
+spawn "$pidfile" >/dev/null
+exit 0

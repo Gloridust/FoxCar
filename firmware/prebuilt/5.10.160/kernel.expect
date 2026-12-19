@@ -1,0 +1,15 @@
+# 出厂内核指纹：install-stock.sh --check 拿它和板子比较，任何一项不同就拒绝安装。
+# 由 firmware/kernel/build-modules.sh 从参考树的 System.map 生成，不要手改。
+#   五个符号地址、symbols、sha256：和 /proc/kallsyms 比（规整方法见 kernel/kallsyms-norm.awk，
+#     symbols 是规整后的内核代码符号个数，sha256 是规整并 LC_ALL=C 排序后的全表）
+#   code_size = __init_begin - _text（代码 + 只读数据）：/proc/iomem 里 Kernel code 的大小
+#   data_size = _end - _sdata（数据 + bss）：/proc/iomem 里 Kernel data 的大小
+_stext b00081c0
+crypto_alloc_shash b014d128
+input_register_device b02c41bc
+hci_register_dev b03a897c
+_etext b03f06f0
+symbols 36703
+sha256 6c36a77a2576941a08d4ff3850a03582f13924bbe523794357172a2d9f4b0b87
+code_size 0x5fb000
+data_size 0x878a0

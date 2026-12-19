@@ -1,0 +1,166 @@
+#!/bin/sh
+# S35foxcar-modules：加载 FoxCar 需要、出厂内核没有的模块，并关闭 L2CAP ERTM。
+#
+# 必须在 S40bluetoothd 之前运行：
+# - bluetoothd 5.65 启动时通过 AF_ALG 申请 ecb(aes)、cmac(aes)，需要 af_alg、algif_hash、
+#   algif_skcipher 和出厂自带的 aes_generic（出厂由 insmod_wifi.sh 加载，但那在后台、晚于 S40）；
+# - input 插件连手柄要用内核 HIDP（经典蓝牙，hidp.ko）或 /dev/uhid（BLE HOG，uhid.ko）。
+# 板上没有 udev/mdev 自动加载模块，modprobe 也不认识 /oem/usr/ko，所以按依赖顺序逐个 insmod。
+# 模块由 firmware/kernel/build-modules.sh 编译，install-stock.sh 装到 /oem/usr/ko/foxcar/。
+# 自己编译的完整镜像（内核里已内置这些功能）上本脚本只会关 ERTM，模块不存在时跳过。
+#
+# 内核核对：这些模块是按重建的出厂内核编译的（没有 MODVERSIONS 校验），装到不一样的内核上
+# insmod 可能让内核 oops 甚至卡死。install-stock.sh 安装前已经完整核对过；每次开机加载前这里再用
+# /oem/usr/ko/foxcar/kernel.expect 核对 /proc/kallsyms 里的五个地址（_stext、crypto_alloc_shash、
+# input_register_device、hci_register_dev、_etext），不一致（比如换过内核）或缺少 kernel.expect 就不加载。
+# 手动核对：/etc/init.d/S35foxcar-modules check
+#
+# 防死循环：加载前在 /oem/usr/ko/foxcar/ 写一个 .loading 标记，全部加载完再删掉；如果开机时发现
+# 上次留下的标记（说明上次加载途中死机），这次跳过加载并在日志里说明。
+# 排查后删掉 /oem/usr/ko/foxcar/.loading 即可恢复。
+#
+# 可在 /etc/default/foxcar 里改：
+#   FOXCAR_MODULES_EXTRA    额外加载的模块，默认 "hid-nintendo"（Switch Pro 手柄）；
+#                           USB 切到主机模式后可加 "usbhid xpad"，要 /dev/input/js* 加 "joydev"
+#   FOXCAR_HID_IGNORE_SPECIAL=1   hid.ko 带 ignore_special_drivers=1，所有手柄都交给 hid-generic
+#   FOXCAR_DISABLE_ERTM=0   不关 ERTM（默认关：Xbox 等手柄在 ERTM 下连不上或很快断开）
+
+KO_DIR=/oem/usr/ko/foxcar
+STOCK_KO_DIR=/oem/usr/ko
+KALLSYMS=/proc/kallsyms
+PROC_MODULES=/proc/modules
+FOXCAR_MODULES_EXTRA="hid-nintendo"
+FOXCAR_HID_IGNORE_SPECIAL=0
+FOXCAR_DISABLE_ERTM=1
+# shellcheck source=/dev/null
+[ -r "${FOXCAR_DEFAULTS:-/etc/default/foxcar}" ] && . "${FOXCAR_DEFAULTS:-/etc/default/foxcar}"
+
+say() {
+	echo "foxcar-modules: $*"
+	logger -t foxcar-modules "$*" 2>/dev/null
+}
+
+loaded() {
+	grep -q "^$(echo "$1" | tr - _) " "$PROC_MODULES"
+}
+
+# 板上内核和编模块用的参考内核（$KO_DIR/kernel.expect）的五个地址是否相同；
+# 不同的项打印出来。只读一遍 kallsyms（它很大，读一遍要零点几秒）
+kernel_matches() {
+	if [ ! -r "$KO_DIR/kernel.expect" ]; then
+		echo "缺少 $KO_DIR/kernel.expect（重新运行 install-stock.sh --apply）"
+		return 1
+	fi
+	awk 'NR == FNR {
+		if ($1 ~ /^(_stext|crypto_alloc_shash|input_register_device|hci_register_dev|_etext)$/)
+			want[$1] = $2
+		next
+	}
+	NF == 3 && ($3 in want) && !($3 in got) { got[$3] = $1 }
+	END {
+		n = 0
+		for (k in want) {
+			n++
+			if (!(k in got) || got[k] != want[k]) {
+				printf "%s 期望 %s，实际 %s\n", k, want[k], (k in got) ? got[k] : "无"
+				bad = 1
+			}
+		}
+		if (n != 5) {
+			print "kernel.expect 不完整"
+			bad = 1
+		}
+		exit bad
+	}' "$KO_DIR/kernel.expect" "$KALLSYMS"
+}
+
+load() { # 模块文件 [参数...]
+	local f=$1 name
+	name=$(basename "$f" .ko)
+	loaded "$name" && return 0
+	if [ ! -f "$f" ]; then
+		# 完整镜像里这些功能是内置的，没有 .ko 很正常
+		[ -d "$KO_DIR" ] && say "缺少 $f"
+		return 1
+	fi
+	shift
+	insmod "$f" "$@" 2>/dev/null || { say "insmod $f $* 失败"; return 1; }
+}
+
+start() {
+	local m ok=0 fail=0
+	printf 'Loading foxcar modules: '
+	# 出厂模块：bluetoothd 的 AF_ALG 和内核 SMP 都要 "aes"
+	load "$STOCK_KO_DIR/aes_generic.ko"
+	if [ -d "$KO_DIR" ] && [ -f "$KO_DIR/.loading" ]; then
+		say "上次开机加载模块时死机（$KO_DIR/.loading 还在），这次不加载；排查后删除该文件"
+		fail=1
+	elif [ -d "$KO_DIR" ] && ! why=$(kernel_matches); then
+		say "内核和编模块用的不一致，不加载：$(echo "$why" | tr '\n' ' ')"
+		fail=1
+	elif [ -d "$KO_DIR" ]; then
+		echo $$ >"$KO_DIR/.loading" 2>/dev/null && sync
+		# 顺序按 modinfo depends：af_alg ← algif_*；ff-memless、hid ← hid-* / uhid / hidp
+		if [ "$FOXCAR_HID_IGNORE_SPECIAL" = 1 ]; then
+			hid_args=ignore_special_drivers=1
+		else
+			hid_args=
+		fi
+		for m in af_alg algif_hash algif_skcipher ff-memless hid hid-generic uhid hidp hid-microsoft \
+			$FOXCAR_MODULES_EXTRA; do
+			if [ "$m" = hid ]; then
+				# shellcheck disable=SC2086
+				load "$KO_DIR/hid.ko" $hid_args
+			else
+				load "$KO_DIR/$m.ko"
+			fi && ok=$((ok + 1)) || fail=$((fail + 1))
+		done
+		rm -f "$KO_DIR/.loading" && sync
+	fi
+	# devtmpfs 会自动建 /dev/uhid；万一没有就按 sysfs 里的设备号补建
+	if [ ! -e /dev/uhid ] && [ -r /sys/class/misc/uhid/dev ]; then
+		mknod /dev/uhid c "$(cut -d: -f1 /sys/class/misc/uhid/dev)" "$(cut -d: -f2 /sys/class/misc/uhid/dev)"
+	fi
+	# ERTM：bluetooth 是内置的，参数文件开机就在。要在 bluetoothd 连手柄之前写
+	if [ "$FOXCAR_DISABLE_ERTM" = 1 ] && [ -w /sys/module/bluetooth/parameters/disable_ertm ]; then
+		echo Y >/sys/module/bluetooth/parameters/disable_ertm
+	fi
+	if [ "$fail" -eq 0 ]; then echo "OK ($ok)"; else echo "FAIL ($fail 个失败，见 logread)"; fi
+}
+
+case "$1" in
+start)
+	start
+	;;
+stop)
+	# 关机时不卸载
+	;;
+restart | reload)
+	start
+	;;
+check)
+	# 只核对内核，不加载
+	if why=$(kernel_matches); then
+		echo "内核和 $KO_DIR/kernel.expect 一致"
+	else
+		echo "$why"
+		echo "内核和编模块用的不一致，开机时不会加载模块"
+		exit 1
+	fi
+	;;
+status)
+	for m in aes_generic af_alg algif_hash algif_skcipher ff_memless hid hid_generic uhid hidp hid_microsoft \
+		$FOXCAR_MODULES_EXTRA; do
+		if loaded "$m"; then echo "$m: 已加载"; else echo "$m: 未加载"; fi
+	done
+	echo "disable_ertm: $(cat /sys/module/bluetooth/parameters/disable_ertm 2>/dev/null)"
+	[ -f "$KO_DIR/.loading" ] && echo "注意：$KO_DIR/.loading 存在，开机时会跳过加载"
+	if [ -d "$KO_DIR" ]; then
+		if kernel_matches >/dev/null; then echo "内核核对：一致"; else echo "内核核对：不一致（$0 check 看详情）"; fi
+	fi
+	;;
+*)
+	echo "Usage: $0 {start|stop|restart|status|check}"
+	exit 1
+	;;
+esac
