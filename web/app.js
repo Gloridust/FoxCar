@@ -26,6 +26,9 @@
     speed_kp: ['轮速闭环 Kp', ''], speed_ki: ['轮速闭环 Ki', ''], closed_loop: ['轮速闭环', ''],
     stall_pwm: ['堵转判定占空比', '0–1'], stall_speed: ['堵转判定速度', 'm/s'], stall_time_s: ['堵转判定时长', 's'],
     battery_low_v: ['低电压限速', 'V'], battery_cutoff_v: ['截止电压停车', 'V'],
+    supervisor_timeout_s: ['遥控全断开后退出自动', 's，0 不检查'],
+    nn_throttle_deadband: ['模型油门死区', '0–0.5'], auto_blocked_stop: ['受阻禁止前进阈值', '0–1，0 关闭'],
+    auto_blocked_release: ['受阻解除阈值', '0–1'], auto_blocked_timeout_s: ['受阻多久退出自动', 's，0 不退出'],
   };
   const SKILL_DEFAULTS = {
     drive_for: { distance_m: 0.5, speed: 0.3 }, turn: { angle_deg: 90 },
