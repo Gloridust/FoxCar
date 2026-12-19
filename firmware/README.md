@@ -145,6 +145,10 @@ FIT 头里的哈希），在 `/etc/luckfox.cfg` 写 `RGB_ENABLE=0`。要恢复�
 
 ### 4. 板上验证（lead 执行）
 
+2026-12-19 已在出厂镜像的板子上做过 1)–3)，没有安装（文件推到 `/tmp`，内存盘）：`--check` 全部一致；13 个模块按 S35
+的顺序加载全部成功，`/dev/uhid` 是 `crw------- 10, 239`，内核日志只有 usbhid 注册的两行；新 bluetoothd 前台运行时
+加载了 input、hog 插件，没有报错。之后又按相反顺序卸载了 HID 相关模块，恢复出厂 bluetoothd。4) 以后还没做。
+
 ```sh
 # 1) 自动核对内核指纹和 RGB（只读）；内核不一致会以退出码 1 拒绝
 firmware/install-stock.sh --check
