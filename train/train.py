@@ -177,6 +177,10 @@ def main() -> None:
     if not blocked_trained:
         print(f"warning: 受阻标签只有一类（受阻 {n_pos} 帧、不受阻 {n_neg} 帧），不训练受阻头；"
               f"说明文件会写 blocked_trained=false。要训练它，录制时需要测距（tof_mm）", flush=True)
+        if n_neg == 0 and not args.keep_idle:
+            print("warning: 没有测距时，人在障碍物前停车的帧会被当成静止帧丢掉，模型学不会靠油门停车"
+                  "（仿真里 0/12）。可以加 --keep-idle 保留它们，但录制时只能在该停的地方停，"
+                  "见 train/README.md「没有测距时」", flush=True)
     w = (args.w_steer, args.w_throttle, args.w_blocked if blocked_trained else 0.0)
     weights = tr_idx.weight.astype(np.float64)
     launch = (np.abs(tr_idx.v) < 0.05) & (tr_idx.throttle > 0.05) & tr_idx.throttle_ok
